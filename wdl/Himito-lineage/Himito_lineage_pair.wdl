@@ -34,6 +34,7 @@ workflow Himito_lineage_eval {
         String? merge_extra_args
         Boolean snv_only = true
         Boolean pass_only = true
+        Boolean shared_variants = false
     }
 
     call CalculateCoverage as CalculateCoveragePacBio {
@@ -111,21 +112,25 @@ workflow Himito_lineage_eval {
                 extra_args = call_extra_args,
                 himito_docker = himito_docker
         }
-
-        call identify_shared_vcf as IdentifySharedVCF {
-            input:
-                pacbio_vcf = PacbioCall.vcf,
-                ont_vcf = OntCall.vcf,
-                prefix = depth_prefix,
-                extra_args = merge_extra_args,
-                snv_only = snv_only,
-                pass_only = pass_only
+        if (shared_variants) {
+            call identify_shared_vcf as IdentifySharedVCF {
+                input:
+                    pacbio_vcf = PacbioCall.vcf,
+                    ont_vcf = OntCall.vcf,
+                    prefix = depth_prefix,
+                    extra_args = merge_extra_args,
+                    snv_only = snv_only,
+                    pass_only = pass_only
+            }
         }
+
 
         call Himito_lineage as HimitoLineage {
             input:
-                shared_vcf = IdentifySharedVCF.vcf,
-                shared_vcf_tbi = IdentifySharedVCF.vcf_tbi,
+                pacbio_vcf = select_first([IdentifySharedVCF.vcf, PacbioCall.vcf]),
+                ont_vcf = select_first([IdentifySharedVCF.vcf, OntCall.vcf]),
+                pacbio_datatype = pacbio_datatype,
+                ont_datatype = ont_datatype,
                 pacbio_matrix = PacbioCall.read_var_mat,
                 ont_matrix = OntCall.read_var_mat,
                 prefix = depth_prefix,
@@ -175,8 +180,8 @@ workflow Himito_lineage_eval {
         File coverage_metrics = CombineCoverageMetrics.combined
         Array[File] per_coverage_metrics = ScorePair.metrics
         Array[File] haplotype_support = ScorePair.support
-        Array[File] shared_vcf = IdentifySharedVCF.vcf
-        Array[File] shared_vcf_tbi = IdentifySharedVCF.vcf_tbi
+        Array[File?] shared_vcf = IdentifySharedVCF.vcf
+        Array[File?] shared_vcf_tbi = IdentifySharedVCF.vcf_tbi
 
         Array[File] pb_vcf = PacbioCall.vcf
         Array[File] pb_raw_matrix = PacbioCall.read_var_mat
@@ -363,7 +368,7 @@ task identify_shared_vcf {
     command <<<
         set -euxo pipefail
         # Avoid /tmp space issues on some workers.
-        export TMPDIR="${TMPDIR:-$PWD/bcftools_tmp}"
+        export TMPDIR="$PWD/bcftools_tmp"
         mkdir -p "$TMPDIR"
 
         # Normalize to bgzip + tabix (Himito quick-start emits plain .vcf).
@@ -408,10 +413,12 @@ task identify_shared_vcf {
 
 task Himito_lineage {
     input {
-        File shared_vcf
-        File shared_vcf_tbi
+        File pacbio_vcf
+        File ont_vcf
         File pacbio_matrix
         File ont_matrix
+        String pacbio_datatype
+        String ont_datatype
         String prefix
         Float min_hf
         Float max_hf
@@ -425,19 +432,19 @@ task Himito_lineage {
     command <<<
         set -euxo pipefail
         /Himito/target/release/Himito lineage -m "~{pacbio_matrix}" \
-                                              -v "~{shared_vcf}" \
+                                              -v "~{pacbio_vcf}" \
                                               --min-hf ~{min_hf} \
                                               --max-hf ~{max_hf} \
-                                              -d "pacbio" \
+                                              -d ~{pacbio_datatype} \
                                               -o "~{prefix}.pb" \
                                               ~{true="--include-non-snvs --collapse-hp" false="" collapse_hp} \
                                               ~{extra_args}
 
         /Himito/target/release/Himito lineage -m "~{ont_matrix}" \
-                                        -v "~{shared_vcf}" \
+                                        -v "~{ont_vcf}" \
                                         --min-hf ~{min_hf} \
                                         --max-hf ~{max_hf} \
-                                        -d "ont-denoised" \
+                                        -d ~{ont_datatype} \
                                         -o "~{prefix}.ont" \
                                         ~{true="--include-non-snvs --collapse-hp" false="" collapse_hp} \
                                         ~{extra_args}
@@ -553,7 +560,7 @@ task ScorePair {
         Float ont_coverage
         File pb_vcf
         File ont_vcf
-        File shared_vcf
+        File? shared_vcf
         File pb_tree
         File ont_tree
         File pb_raw_matrix
@@ -568,7 +575,7 @@ task ScorePair {
         PYTHONPATH=/opt/lineage_sim python - \
             "~{sample_id}" "~{target}" "~{effective_target}" "~{prefix}" \
             "~{pb_source_coverage}" "~{ont_source_coverage}" "~{pb_coverage}" "~{ont_coverage}" \
-            "~{pb_vcf}" "~{ont_vcf}" "~{shared_vcf}" \
+            "~{pb_vcf}" "~{ont_vcf}" "~{default="" shared_vcf}" \
             "~{pb_tree}" "~{pb_raw_matrix}" "~{pb_cleaned_matrix}" \
             "~{ont_tree}" "~{ont_raw_matrix}" "~{ont_cleaned_matrix}" <<'PYTHON'
         import json
@@ -586,6 +593,9 @@ task ScorePair {
                       ont_source_limited=float(ont_source) < int(target))
         snv = re.compile(r"m\.\d+[ACGT]>[ACGT]")
         for label, path in zip(("pb", "ont", "shared"), paths[:3]):
+            if not path:
+                depths[f"{label}_pass_alleles"] = depths[f"{label}_pass_snvs"] = None
+                continue
             calls = detected_variants_with_hf_from_vcf(path)
             depths[f"{label}_pass_alleles"] = len(calls)
             depths[f"{label}_pass_snvs"] = sum(bool(snv.fullmatch(v)) for v in calls)

@@ -25,7 +25,7 @@ Options:
           output VCF path
 
   -b, --bam <BAM>
-          raw pre-denoise BAM for calling, filtering and read genotyping
+          raw pre-denoise BAM for strand checks, linkage rescue and final read genotyping
 
   -k, --k <K>
           k-mer size of the anchor graph
@@ -64,6 +64,9 @@ Options:
 
       --no-left-align
           keep the graph's indel spellings instead of left-aligning them
+
+      --linkage-rescue
+          enable read-linkage rescue of low-frequency SNVs (PacBio and ONT, default off)
 
   -h, --help
           Print help (see a summary with '-h')

@@ -99,12 +99,17 @@ msbwt2-build -o sr_msbwt.npy <srWGS.chrM.fasta.gz>
 ```
 
 `-b/--bam` takes the raw (pre-denoise) BAM of the same reads. `--input-bam` is accepted as an alias.
-For ONT with a BAM, the graph supplies candidate alleles. BAM re-genotyping supplies the ALT
-count, callable read depth, strand and permutation evidence, and both the pre-permutation
-`<output>.raw_matrix.csv` and final `<output>.matrix.csv`. Ambiguous genotypes are missing.
-PacBio uses graph ALT counts, depth, and read genotypes for calling and permutation.
-With a BAM, PacBio rechecks strand flags and re-genotypes the retained variants for the final
-`<output>.matrix.csv`.
+ONT and PacBio use graph ALT counts, depth and read genotypes for calling,
+permutation filtering and `<output>.raw_matrix.csv`. The BAM supplies strand
+information and a targeted recheck of strand-flagged indels. After permutation
+filtering, Himito re-genotypes retained sites and any linkage candidates
+from the BAM. It rechecks linkage before writing `<output>.matrix.csv`.
+Linkage rescue is off by default for PacBio and ONT. Add `--linkage-rescue`
+to `quick-start` or use `call --bam reads.bam --linkage-rescue` to enable it.
+The VCF INFO flag `LINKAGE_RESCUED` marks SNVs added or promoted to PASS by
+rescue. `LINK` records the partner allele and log10 p-value.
+Ambiguous BAM genotypes are missing. Graph VCF counts can therefore differ
+from counts in the final matrix.
 Without a BAM, both matrices come from the graph and BAM-based filters and
 linkage rescue are unavailable.
 The strand-bias action, permutation mode and genotyping gates are set by the data type.
@@ -155,7 +160,7 @@ The imputed read–variant matrix `<prefix>.cleaned_matrix_all_variants.csv` con
                                  --max-hf 0.95
 ```
 
-Outputs include the mutation tree, the read-level Newick tree, and the cleaned haplotype map. `<output_prefix>.raw_variant_cooccurrence.tsv` uses pre-imputation genotypes for reads callable at both sites. `<output_prefix>.variant_cooccurrence.tsv` uses imputed genotypes for the same variant pairs. `--debug` also writes `<output_prefix>.raw_haplotype_map.tsv`.
+Outputs include the mutation tree, the read-level Newick tree, and `<output_prefix>.cleaned_haplotype_map.tsv`. This map replaces the separate molecule summary. Each row gives `haplotype_id`, `n_mutations`, `n_reads`, comma-separated supporting read names (`read_name`), and comma-separated `variants` in matrix order. An ancestral haplotype has an empty variant list. A synthetic `Hroot` has zero reads. `<output_prefix>.raw_variant_cooccurrence.tsv` uses pre-imputation genotypes for reads callable at both sites. `<output_prefix>.variant_cooccurrence.tsv` uses imputed genotypes for the same variant pairs. `--debug` also writes `<output_prefix>.raw_haplotype_map.tsv`.
 
 Three diagnostic files are always written:
 

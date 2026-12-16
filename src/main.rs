@@ -132,8 +132,12 @@ enum Commands {
         #[clap(long = "no-left-align", action, hide_short_help = true)]
         no_left_align: bool,
 
-        /// turn off read-linkage rescue of low-frequency SNVs (ONT only)
-        #[clap(long = "no-linkage-rescue", action, hide_short_help = true)]
+        /// enable read-linkage rescue of low-frequency SNVs (PacBio and ONT, default off)
+        #[clap(long, action)]
+        linkage_rescue: bool,
+
+        // Accept explicit opt-outs from older workflows.
+        #[clap(long, hide = true, conflicts_with = "linkage_rescue")]
         no_linkage_rescue: bool,
 
         /// keep threshold of the denoise site model (ont-denoised only)
@@ -297,7 +301,7 @@ enum Commands {
         #[clap(short, long, value_parser, required = true)]
         output_file: PathBuf,
 
-        /// raw pre-denoise BAM for calling, filtering and read genotyping
+        /// raw pre-denoise BAM for strand checks, linkage rescue and final read genotyping
         #[clap(short = 'b', long = "bam", alias = "input-bam", value_parser)]
         bam: Option<PathBuf>,
 
@@ -340,6 +344,14 @@ enum Commands {
         /// keep the graph's indel spellings instead of left-aligning them
         #[clap(long = "no-left-align", action, hide_short_help = true)]
         no_left_align: bool,
+
+        /// enable read-linkage rescue of low-frequency SNVs (PacBio and ONT, default off)
+        #[clap(long, action, requires = "bam")]
+        linkage_rescue: bool,
+
+        // Accept explicit opt-outs from older workflows.
+        #[clap(long, hide = true, conflicts_with = "linkage_rescue")]
+        no_linkage_rescue: bool,
 
         /// PacBio opt-in: admit out-of-tract small indels with HF ≥ this (still < indel_false_threshold)
         #[clap(long, value_parser, hide = true)]
@@ -479,7 +491,7 @@ enum Commands {
         )]
         data_type: String,
 
-        /// output prefix; writes <prefix>.haplotype_map.tsv and the trees
+        /// output prefix; writes <prefix>.cleaned_haplotype_map.tsv and the trees
         #[clap(short, long, value_parser, required = true)]
         output_prefix: String,
 
@@ -584,7 +596,8 @@ fn main() {
             permutation_frequency_threshold,
             permutation_rounds,
             no_left_align,
-            no_linkage_rescue,
+            linkage_rescue,
+            no_linkage_rescue: _,
             denoise_keep_vaf,
             indel_linked_min_hf,
         } => {
@@ -643,7 +656,7 @@ fn main() {
                 permutation_frequency_threshold,
                 permutation_rounds,
                 left_align,
-                no_linkage_rescue,
+                linkage_rescue,
                 indel_linked_min_hf,
             );
             let methyl_output = output_prefix.with_extension("bed");
@@ -732,6 +745,8 @@ fn main() {
             permutation_frequency_threshold,
             permutation_rounds,
             no_left_align,
+            linkage_rescue,
+            no_linkage_rescue: _,
             indel_linked_min_hf,
         } => {
             let left_align = !no_left_align;
@@ -756,7 +771,7 @@ fn main() {
                 permutation_frequency_threshold,
                 permutation_rounds,
                 left_align,
-                false,
+                linkage_rescue,
                 indel_linked_min_hf,
             );
         }
@@ -885,6 +900,37 @@ fn main() {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn linkage_rescue_is_opt_in() {
+        for platform in ["pacbio", "ont-r10"] {
+            for mut args in [
+                vec!["Himito", "call", "--graphfile", "a.gfa", "--reference-fasta", "r.fa",
+                     "--sample-id", "s", "--output-file", "o.vcf", "-d", platform],
+                vec!["Himito", "quick-start", "--input-bam", "a.bam", "--reference-path", "r.fa",
+                     "--sample-id", "s", "--output-prefix", "o", "-d", platform],
+            ] {
+                let enabled = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+                    Commands::Call { linkage_rescue, .. } | Commands::QuickStart { linkage_rescue, .. } => linkage_rescue,
+                    _ => unreachable!(),
+                };
+                if args[1] == "call" {
+                    assert!(!enabled(&args));
+                    args.push("--linkage-rescue");
+                    assert!(Cli::try_parse_from(&args).is_err());
+                    args.pop();
+                    args.extend(["--bam", "a.bam"]);
+                }
+                assert!(!enabled(&args));
+                args.push("--no-linkage-rescue");
+                assert!(!enabled(&args));
+                args.push("--linkage-rescue");
+                assert!(Cli::try_parse_from(&args).is_err());
+                args.remove(args.len() - 2);
+                assert!(enabled(&args));
+            }
+        }
+    }
 
     #[test]
     fn value_parsers_enforce_ranges() {

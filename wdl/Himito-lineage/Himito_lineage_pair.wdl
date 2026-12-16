@@ -186,7 +186,6 @@ workflow Himito_lineage_eval {
         Array[File] pb_raw_var_cooccurrence = HimitoLineage.pb_raw_var_cooccurrence
         Array[File] pb_read_var_mat = HimitoLineage.pb_read_var_mat
         Array[File] pb_haplotype_map = HimitoLineage.pb_haplotype_map
-        Array[File] pb_molecule_summary = HimitoLineage.pb_molecule_summary
 
         Array[File] ont_vcf = OntCall.vcf
         Array[File] ont_raw_matrix = OntCall.read_var_mat
@@ -196,7 +195,6 @@ workflow Himito_lineage_eval {
         Array[File] ont_raw_var_cooccurrence = HimitoLineage.ont_raw_var_cooccurrence
         Array[File] ont_read_var_mat = HimitoLineage.ont_read_var_mat
         Array[File] ont_haplotype_map = HimitoLineage.ont_haplotype_map
-        Array[File] ont_molecule_summary = HimitoLineage.ont_molecule_summary
     }
 }
 
@@ -454,7 +452,6 @@ task Himito_lineage {
         File? pb_analysis_matrix = "~{prefix}.pb.cleaned_matrix_including_non_snvs.csv"
         File pb_raw_var_cooccurrence = "~{prefix}.pb.raw_variant_cooccurrence.tsv"
         File pb_haplotype_map = "~{prefix}.pb.cleaned_haplotype_map.tsv" 
-        File pb_molecule_summary = "~{prefix}.pb.molecule_summary.tsv" 
 
         File ont_mutation_tree = "~{prefix}.ont.mutation_tree.tsv"
         File ont_read_lineage = "~{prefix}.ont.read_lineage.nwk"
@@ -463,7 +460,6 @@ task Himito_lineage {
         File? ont_analysis_matrix = "~{prefix}.ont.cleaned_matrix_including_non_snvs.csv"
         File ont_raw_var_cooccurrence = "~{prefix}.ont.raw_variant_cooccurrence.tsv"
         File ont_haplotype_map = "~{prefix}.ont.cleaned_haplotype_map.tsv" 
-        File ont_molecule_summary = "~{prefix}.ont.molecule_summary.tsv" 
     }
 
     #########################

@@ -870,20 +870,19 @@ pub fn generate_cigar(
                     .get("seq")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-            let alt_seq = mask_ns(&alt_sequence);
-            let alt_length = alt_seq.len();
-
             if ref_length > maxlength || ref_length < k {
                 return (edge.clone(), None);
             }
 
-            if alt_seq == ref_seq {
+            // Check identity before masking turns an identical reference N into an N/n mismatch.
+            if alt_sequence == ref_seq {
                 return (edge.clone(), Some(format!("{}=", ref_length)));
             }
 
-            if alt_length > maxlength {
+            if alt_sequence.len() > maxlength {
                 return (edge.clone(), None);
             }
+            let alt_seq = mask_ns(&alt_sequence);
             let cigar = gap_open_aligner(&ref_seq, &alt_seq);
             // std::thread::sleep(std::time::Duration::from_millis(50));
 

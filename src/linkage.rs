@@ -1,12 +1,14 @@
 //! Read-linkage rescue of low-frequency SNVs: a sub-2% lineage marker rides on the same molecules as the
 //! other markers; a sequencing error does not.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use rust_htslib::bam::{self, ext::BamRecordExtensions, record::{Aux, Cigar}, Read as HtsRead};
+use rust_htslib::bam::{self, record::{Aux, Cigar}, Read as HtsRead};
 use rustc_hash::FxHashMap;
 use crate::denoise::base_to_idx;
 use crate::scite::lchoose;
@@ -77,65 +79,10 @@ pub fn log10_hyper_sf(k: u32, n_total: u32, k_succ: u32, n_draw: u32) -> f64 {
     (ln_sf / std::f64::consts::LN_10).min(0.0)
 }
 
-struct Fenwick {
-    t: Vec<u32>,
-}
-
-impl Fenwick {
-    fn new(n: usize) -> Self {
-        Fenwick { t: vec![0; n + 1] }
-    }
-
-    fn add(&mut self, i: usize) {
-        let mut i = i + 1;
-        while i < self.t.len() {
-            self.t[i] += 1;
-            i += i & i.wrapping_neg();
-        }
-    }
-
-    /// Sum over indices `0..=i`.
-    fn prefix(&self, i: usize) -> u32 {
-        let mut i = (i + 1).min(self.t.len() - 1);
-        let mut s = 0;
-        while i > 0 {
-            s += self.t[i];
-            i &= i - 1;
-        }
-        s
-    }
-}
-
-/// For each query `(lo, hi)` with `lo <= hi`: the (forward, reverse) number of half-open spans with
-/// `start <= lo` and `end > hi`.
-fn cocover_counts(spans: &[(u32, u32, bool)], queries: &[(u32, u32)], len: u32) -> Vec<[u32; 2]> {
-    let mut by_start: Vec<usize> = (0..spans.len()).collect();
-    by_start.sort_unstable_by_key(|&i| spans[i].0);
-    let mut by_lo: Vec<usize> = (0..queries.len()).collect();
-    by_lo.sort_unstable_by_key(|&i| queries[i].0);
-
-    let mut trees = [Fenwick::new(len as usize + 1), Fenwick::new(len as usize + 1)];
-    let mut inserted = [0u32; 2];
-    let mut out = vec![[0, 0]; queries.len()];
-    let mut si = 0;
-    for qi in by_lo {
-        let (lo, hi) = queries[qi];
-        while si < by_start.len() && spans[by_start[si]].0 <= lo {
-            let (_, end, rev) = spans[by_start[si]];
-            trees[rev as usize].add(end.min(len) as usize);
-            inserted[rev as usize] += 1;
-            si += 1;
-        }
-        out[qi] = [0, 1].map(|s| inserted[s] - trees[s].prefix(hi as usize));
-    }
-    out
-}
-
 struct ReadInfo {
     reverse: bool,
     has_primary: bool,
     err: f64,
-    spans: Vec<(u32, u32)>,
 }
 
 struct Candidate {
@@ -147,12 +94,7 @@ struct Candidate {
     fwd: u32,
     rev: u32,
     reads: Vec<u32>,
-}
-
-impl Candidate {
-    fn name(&self) -> String {
-        format!("m.{}{}>{}", self.pos + 1, self.ref_base as char, self.alt_base as char)
-    }
+    callable: Arc<[u32]>,
 }
 
 fn nm_tag(rec: &bam::Record) -> Option<f64> {
@@ -178,10 +120,6 @@ fn query_alignment_length(rec: &bam::Record) -> u32 {
         .sum()
 }
 
-fn span_index(spans: &[(u32, u32)], p: u32) -> Option<usize> {
-    spans.iter().position(|&(s, e)| s <= p && p < e)
-}
-
 /// Pair rule on both strands together or on one strand (`per_strand`): of `n_total` reads co-covering
 /// alleles A and B, `k_succ` carry A, `n_draw` carry B and `k` carry both. `Some((enrichment, log10 p))` if it passes.
 fn pair_rule(k: u32, n_total: u32, k_succ: u32, n_draw: u32, per_strand: bool) -> Option<(f64, f64)> {
@@ -201,21 +139,104 @@ fn pair_rule(k: u32, n_total: u32, k_succ: u32, n_draw: u32, per_strand: bool) -
     (lp <= max_log10p).then_some((enrich, lp))
 }
 
-/// Read-linkage rescue on `ref_name` of a coordinate-sorted BAM (the raw, pre-denoise reads).
-/// Returns every accepted allele, called already or not, sorted by position.
-pub fn rescue(bam_path: &Path, refseq: &[u8], ref_name: &str) -> Result<(Vec<LinkCall>, LinkSummary)> {
+/// Evaluate both strands using one population of jointly callable molecules.
+fn score_pair(calls: impl Iterator<Item = (bool, bool, bool)>) -> Option<(u32, f64, f64)> {
+    let mut counts = [[0u32; 4]; 2];
+    for (reverse, a, b) in calls {
+        let strand = &mut counts[reverse as usize];
+        strand[0] += u32::from(a && b);
+        strand[1] += 1;
+        strand[2] += u32::from(a);
+        strand[3] += u32::from(b);
+    }
+    let [k, n, a, b] = std::array::from_fn(|i| counts[0][i] + counts[1][i]);
+    let (enrich, lp) = pair_rule(k, n, a, b, false)?;
+    for [k, n, a, b] in counts {
+        pair_rule(k, n, a, b, true)?;
+    }
+    Some((k, enrich, lp))
+}
+
+type ScoredPair = (u32, u32, u32, f64, f64);
+
+#[derive(Default)]
+pub(crate) struct RescueEvidence {
+    candidates: Vec<LinkCall>,
+    pairs: Vec<ScoredPair>,
+    strands: FxHashMap<String, bool>,
+}
+
+impl RescueEvidence {
+    pub(crate) fn candidates(&self) -> &[LinkCall] {
+        &self.candidates
+    }
+
+    fn select(&self, pairs: impl IntoIterator<Item = ScoredPair>) -> Vec<LinkCall> {
+        let mut best: Vec<Option<(u32, u32, f64, f64)>> = vec![None; self.candidates.len()];
+        for (a, b, shared, enrich, lp) in pairs {
+            for (allele, partner) in [(a, b), (b, a)] {
+                let slot = &mut best[allele as usize];
+                if slot.is_none_or(|old| lp < old.3) {
+                    *slot = Some((partner, shared, enrich, lp));
+                }
+            }
+        }
+        let names: Vec<_> = self.candidates.iter().map(LinkCall::name).collect();
+        self.candidates.iter().zip(best).filter_map(|(allele, partner)| {
+            let (partner, shared, enrich, log10p) = partner?;
+            Some(LinkCall {
+                partner_name: names[partner as usize].clone(),
+                shared,
+                enrich,
+                log10p,
+                ..allele.clone()
+            })
+        }).collect()
+    }
+
+    pub(crate) fn recheck(
+        &self,
+        read_record: &HashMap<String, Vec<serde_json::Value>>,
+        cover_record: &HashMap<String, HashSet<String>>,
+    ) -> Vec<LinkCall> {
+        let calls: Vec<_> = self.candidates.iter().map(|candidate| {
+            let name = candidate.name();
+            (crate::call::alt_reads(read_record, &name), cover_record.get(&name))
+        }).collect();
+        let passing: Vec<_> = self.pairs.par_iter().filter_map(|&(a, b, ..)| {
+            let (alt_a, cover_a) = &calls[a as usize];
+            let (alt_b, cover_b) = &calls[b as usize];
+            let (cover_a, cover_b) = ((*cover_a)?, (*cover_b)?);
+            let (shared, enrich, lp) = score_pair(cover_a.intersection(cover_b).filter_map(|read| {
+                let reverse = *self.strands.get(read)?;
+                Some((reverse, alt_a.contains(read.as_str()), alt_b.contains(read.as_str())))
+            }))?;
+            Some((a, b, shared, enrich, lp))
+        }).collect();
+        self.select(passing)
+    }
+}
+
+impl LinkCall {
+    fn name(&self) -> String {
+        format!("m.{}{}>{}", self.pos + 1, self.ref_allele, self.alt_allele)
+    }
+}
+
+/// Discover candidate rescue pairs in the raw, pre-denoise BAM.
+pub(crate) fn rescue(bam_path: &Path, refseq: &[u8], ref_name: &str) -> Result<(RescueEvidence, LinkSummary)> {
     let t0 = Instant::now();
     let mut summary = LinkSummary::default();
     let open = || bam::Reader::from_path(bam_path).with_context(|| format!("cannot open linkage BAM {bam_path:?}"));
 
     // Pass 1, per read: strand of the primary, error rate (max NM / aligned query length over its
-    // records) and merged reference spans.
+    // records).
     let mut reader = open()?;
     let tid = match reader.header().tid(ref_name.as_bytes()) {
         Some(t) => t as i32,
         None => {
             eprintln!("Warning: linkage rescue: contig {ref_name} not in {}; skipped", bam_path.display());
-            return Ok((vec![], summary));
+            return Ok((RescueEvidence::default(), summary));
         }
     };
     let mut ids: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
@@ -232,7 +253,7 @@ pub fn rescue(bam_path: &Path, refseq: &[u8], ref_name: &str) -> Result<(Vec<Lin
             None => {
                 let id = reads.len() as u32;
                 ids.insert(rec.qname().to_vec(), id);
-                reads.push(ReadInfo { reverse: rec.is_reverse(), has_primary: false, err: 0.0, spans: vec![] });
+                reads.push(ReadInfo { reverse: rec.is_reverse(), has_primary: false, err: 0.0 });
                 id
             }
         };
@@ -250,26 +271,10 @@ pub fn rescue(bam_path: &Path, refseq: &[u8], ref_name: &str) -> Result<(Vec<Lin
         if qlen > 0 {
             info.err = info.err.max(nm.unwrap_or(0.0) / qlen as f64);
         }
-        let mut blocks = rec.aligned_blocks();
-        if let Some(first) = blocks.next() {
-            let last = blocks.last().unwrap_or(first);
-            info.spans.push((first[0].max(0) as u32, last[1].max(0) as u32));
-        }
-    }
-    for info in reads.iter_mut() {
-        info.spans.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(info.spans.len());
-        for &(s, e) in &info.spans {
-            match merged.last_mut() {
-                Some(m) if s <= m.1 => m.1 = m.1.max(e),
-                _ => merged.push((s, e)),
-            }
-        }
-        info.spans = merged;
     }
     summary.reads = reads.len();
     if reads.is_empty() {
-        return Ok((vec![], summary));
+        return Ok((RescueEvidence::default(), summary));
     }
     let mut errs: Vec<f64> = reads.iter().map(|r| r.err).collect();
     errs.sort_unstable_by(|a, b| a.total_cmp(b));
@@ -292,7 +297,7 @@ pub fn rescue(bam_path: &Path, refseq: &[u8], ref_name: &str) -> Result<(Vec<Lin
         let Some(ref_base) = refseq.get(pos as usize).map(|b| b.to_ascii_uppercase()) else { continue };
         let Some(ref_idx) = base_to_idx(ref_base) else { continue };
         let mut counts = [0u32; 4];
-        let mut depth = 0u32;
+        let mut callable = Vec::new();
         let mut alt_obs: Vec<(u32, usize)> = Vec::new();
         for a in col.alignments() {
             if a.is_del() || a.is_refskip() {
@@ -308,18 +313,21 @@ pub fn rescue(bam_path: &Path, refseq: &[u8], ref_name: &str) -> Result<(Vec<Lin
             if bad[id as usize] || last_col[id as usize] == pos {
                 continue;
             }
-            last_col[id as usize] = pos;
-            depth += 1;
             if let Some(bi) = base_to_idx(rec.seq()[qpos]) {
+                last_col[id as usize] = pos;
+                callable.push(id);
                 counts[bi] += 1;
                 if bi != ref_idx {
                     alt_obs.push((id, bi));
                 }
             }
         }
+        let depth = callable.len() as u32;
         if depth == 0 {
             continue;
         }
+        callable.sort_unstable();
+        let callable: Arc<[u32]> = callable.into();
         for bi in 0..4 {
             let ac = counts[bi];
             let hf = ac as f64 / depth as f64;
@@ -338,6 +346,7 @@ pub fn rescue(bam_path: &Path, refseq: &[u8], ref_name: &str) -> Result<(Vec<Lin
                 fwd: ac - rev,
                 rev,
                 reads: ids_here,
+                callable: Arc::clone(&callable),
             });
         }
     }
@@ -384,88 +393,48 @@ pub fn rescue(bam_path: &Path, refseq: &[u8], ref_name: &str) -> Result<(Vec<Lin
     pairs.sort_unstable();
     summary.pairs_tested = pairs.len();
 
-    // Good reads co-covering each pair, by strand: one span covering both positions (Fenwick sweep),
-    // or two different spans of a split read.
-    let good: Vec<&ReadInfo> = reads.iter().zip(&bad).filter(|(_, &b)| !b).map(|(r, _)| r).collect();
-    let spans: Vec<(u32, u32, bool)> = good
-        .iter()
-        .flat_map(|r| r.spans.iter().map(move |&(s, e)| (s, e, r.reverse)))
-        .collect();
-    let multi: Vec<&ReadInfo> = good.iter().copied().filter(|r| r.spans.len() > 1).collect();
-    let queries: Vec<(u32, u32)> = pairs.iter().map(|&(a, b)| (pos_of[a as usize], pos_of[b as usize])).collect();
-    let mut cocover = cocover_counts(&spans, &queries, refseq.len() as u32);
-    cocover.par_iter_mut().zip(queries.par_iter()).for_each(|(c, &(lo, hi))| {
-        for r in &multi {
-            if let (Some(i), Some(j)) = (span_index(&r.spans, lo), span_index(&r.spans, hi)) {
-                if i != j {
-                    c[r.reverse as usize] += 1;
-                }
-            }
-        }
-    });
-
-    // Pair rule overall and on each strand, counting only carriers that co-cover both positions.
-    let passing: Vec<(u32, u32, u32, f64, f64)> = pairs
-        .par_iter()
-        .zip(cocover.par_iter())
-        .filter_map(|(&(ia, ib), &n)| {
-            let (a, b) = (&cands[ia as usize], &cands[ib as usize]);
-            let (lo, hi) = (a.pos, b.pos);
-            let strand_counts = |ids: &[u32]| {
-                let mut c = [0u32; 2];
-                for &r in ids {
-                    let info = &reads[r as usize];
-                    if span_index(&info.spans, lo).is_some() && span_index(&info.spans, hi).is_some() {
-                        c[info.reverse as usize] += 1;
-                    }
-                }
-                c
-            };
-            let big_k = strand_counts(&a.reads);
-            let small_n = strand_counts(&b.reads);
-            let shared: Vec<u32> = a.reads.iter().copied().filter(|r| b.reads.binary_search(r).is_ok()).collect();
-            let k = strand_counts(&shared);
-            let both = |v: [u32; 2]| v[0] + v[1];
-            let (enrich, lp) = pair_rule(both(k), both(n), both(big_k), both(small_n), false)?;
-            for s in 0..2 {
-                pair_rule(k[s], n[s], big_k[s], small_n[s], true)?;
-            }
-            Some((ia, ib, both(k), enrich, lp))
-        })
-        .collect();
+    let passing: Vec<ScoredPair> = pairs.par_iter().filter_map(|&(ia, ib)| {
+        let (a, b) = (&cands[ia as usize], &cands[ib as usize]);
+        let (short, long) = if a.callable.len() <= b.callable.len() {
+            (&a.callable, &b.callable)
+        } else {
+            (&b.callable, &a.callable)
+        };
+        let calls = short.iter().filter(|r| long.binary_search(r).is_ok()).map(|&r| {
+            (reads[r as usize].reverse, a.reads.binary_search(&r).is_ok(), b.reads.binary_search(&r).is_ok())
+        });
+        let (shared, enrich, lp) = score_pair(calls)?;
+        Some((ia, ib, shared, enrich, lp))
+    }).collect();
     summary.pairs_passing = passing.len();
 
-    // Each allele keeps its most significant partner.
-    let mut best: Vec<Option<(u32, u32, f64, f64)>> = vec![None; n_c];
-    for &(ia, ib, k, enrich, lp) in &passing {
-        for (me, other) in [(ia, ib), (ib, ia)] {
-            let slot = &mut best[me as usize];
-            if slot.map_or(true, |b| lp < b.3) {
-                *slot = Some((other, k, enrich, lp));
-            }
+    let mut endpoints: Vec<_> = passing.iter().flat_map(|&(a, b, ..)| [a, b]).collect();
+    endpoints.sort_unstable();
+    endpoints.dedup();
+    let pairs = passing.into_iter().map(|(a, b, k, enrich, lp)| {
+        (endpoints.binary_search(&a).unwrap() as u32,
+         endpoints.binary_search(&b).unwrap() as u32, k, enrich, lp)
+    }).collect();
+    let candidates = endpoints.into_iter().map(|i| {
+        let c = &cands[i as usize];
+        LinkCall {
+            pos: c.pos as usize,
+            ref_allele: (c.ref_base as char).to_string(),
+            alt_allele: (c.alt_base as char).to_string(),
+            ac: c.ac,
+            dp: c.dp,
+            fwd: c.fwd,
+            rev: c.rev,
+            partner_name: String::new(),
+            shared: 0,
+            enrich: 0.0,
+            log10p: 0.0,
         }
-    }
-    let calls: Vec<LinkCall> = cands
-        .iter()
-        .zip(&best)
-        .filter_map(|(c, b)| {
-            let (other, shared, enrich, log10p) = (*b)?;
-            Some(LinkCall {
-                pos: c.pos as usize,
-                ref_allele: (c.ref_base as char).to_string(),
-                alt_allele: (c.alt_base as char).to_string(),
-                ac: c.ac,
-                dp: c.dp,
-                fwd: c.fwd,
-                rev: c.rev,
-                partner_name: cands[other as usize].name(),
-                shared,
-                enrich,
-                log10p,
-            })
-        })
-        .collect();
-    summary.accepted = calls.len();
+    }).collect::<Vec<_>>();
+    summary.accepted = candidates.len();
+    let strands = ids.into_iter().filter_map(|(name, id)| {
+        (!bad[id as usize]).then(|| (String::from_utf8_lossy(&name).into_owned(), reads[id as usize].reverse))
+    }).collect();
     println!(
         "Linkage rescue: {} reads ({} above error {:.3} dropped), {} candidates, {} pairs tested, {} pairs passing, {} accepted, {:.1} s",
         summary.reads,
@@ -477,15 +446,15 @@ pub fn rescue(bam_path: &Path, refseq: &[u8], ref_name: &str) -> Result<(Vec<Lin
         summary.accepted,
         t0.elapsed().as_secs_f64()
     );
-    Ok((calls, summary))
+    Ok((RescueEvidence { candidates, pairs, strands }, summary))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::call::{merge_link_calls, write_vcf, Variant, VariantCoverage};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
+    use crate::call::{merge_link_calls, write_vcf, Variant};
     use rust_htslib::bam::header::{Header, HeaderRecord};
     use rust_htslib::bam::record::{CigarString, Record};
     use rust_htslib::bam::{Format, Writer};
@@ -494,6 +463,11 @@ mod tests {
 
     const REF_LEN: usize = 1000;
     const N_READS: usize = 2000;
+
+    fn rescue(path: &Path, reference: &[u8], name: &str) -> Result<(Vec<LinkCall>, LinkSummary)> {
+        let (evidence, summary) = super::rescue(path, reference, name)?;
+        Ok((evidence.select(evidence.pairs.iter().copied()), summary))
+    }
 
     fn fixture_ref() -> Vec<u8> {
         let mut rng = StdRng::seed_from_u64(11);
@@ -587,36 +561,6 @@ mod tests {
     }
 
     #[test]
-    fn fenwick_cocover_matches_brute_force() {
-        let mut rng = StdRng::seed_from_u64(5);
-        let len = 1000u32;
-        let spans: Vec<(u32, u32, bool)> = (0..2000)
-            .map(|_| {
-                let s = rng.random_range(0..len);
-                let e = rng.random_range(s + 1..=len);
-                (s, e, rng.random_bool(0.5))
-            })
-            .collect();
-        let queries: Vec<(u32, u32)> = (0..500)
-            .map(|_| {
-                let a = rng.random_range(0..len);
-                let b = rng.random_range(0..len);
-                (a.min(b), a.max(b))
-            })
-            .collect();
-        let got = cocover_counts(&spans, &queries, len);
-        for (q, &(lo, hi)) in queries.iter().enumerate() {
-            let (mut f, mut r) = (0, 0);
-            for &(s, e, rev) in &spans {
-                if s <= lo && e > hi {
-                    if rev { r += 1 } else { f += 1 }
-                }
-            }
-            assert_eq!(got[q], [f, r], "query {lo}-{hi}");
-        }
-    }
-
-    #[test]
     fn linked_on_both_strands_is_accepted() {
         // Reads 0..40: 20 forward + 20 reverse carry both alleles.
         let (calls, summary) = run_scenario("both", 200, 700, |i| i < 40, |i| i < 40, |_| 10);
@@ -633,6 +577,101 @@ mod tests {
         assert_eq!(a.partner_name, format!("m.701{}>{}", refseq[700] as char, alt_of(refseq[700]) as char));
         assert!(a.log10p <= -10.0 && a.enrich >= 10.0);
         assert_eq!(calls[1].pos, 700);
+    }
+
+    #[test]
+    fn both_platforms_rescue_linked_snvs_only_with_bam_and_rescue_enabled() {
+        let dir = tmp_dir("pacbio_toggle");
+        let reference = fixture_ref();
+        let fasta = dir.join("reference.fa");
+        let graph = dir.join("empty.gfa");
+        std::fs::write(&fasta, format!(">chrM\n{}\n", std::str::from_utf8(&reference).unwrap())).unwrap();
+        // No graph candidates: both output SNVs must come from linkage.
+        std::fs::write(&graph, "H\tVN:Z:1.0\n").unwrap();
+        let records: Vec<_> = (0..400).map(|i| {
+            let mut seq = reference.clone();
+            if i < 20 {
+                for pos in [200, 700] {
+                    seq[pos] = alt_of(seq[pos]);
+                }
+            }
+            rec(&format!("r{i}"), 1, 0, &seq, if i % 2 == 0 { 0 } else { 16 }, 2)
+        }).collect();
+        let bam = write_bam("pacbio_toggle", &records);
+        for (label, platform, input, enabled, expected) in [
+            ("pb_on", "pacbio", Some(bam.as_path()), true, 2),
+            ("pb_off", "pacbio", Some(bam.as_path()), false, 0),
+            ("ont_on", "ont-r10", Some(bam.as_path()), true, 2),
+            ("ont_off", "ont-r10", Some(bam.as_path()), false, 0),
+            ("graph", "pacbio", None, false, 0),
+        ] {
+            let vcf = dir.join(format!("{label}.vcf"));
+            crate::call::start(
+                &graph, &fasta, 21, 2, &vcf, "TEST", 0.002, platform, 0.01, 0.2,
+                input, 0.05, 0.1, 0.7, 1000, true, enabled, None,
+            );
+            let text = std::fs::read_to_string(&vcf).unwrap();
+            let calls: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
+            assert_eq!(calls.len(), expected, "{label}");
+            assert!(calls.iter().all(|l| l.contains("\tPASS\t") && l.contains(";LINKAGE_RESCUED;LINK=")));
+            let matrix = std::fs::read_to_string(vcf.with_extension("matrix.csv")).unwrap();
+            assert_eq!(matrix.lines().skip(1).count(), expected, "{label}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gaps_cannot_supply_joint_callable_coverage() {
+        let reference = fixture_ref();
+        let (a, b) = (199, 699);
+        let records: Vec<_> = (0..N_READS).map(|i| {
+            let mut seq = reference.clone();
+            let name = format!("r{i}");
+            let forward_or_reverse = if i % 2 == 0 { 0 } else { 16 };
+            if i < 40 {
+                seq[a] = alt_of(seq[a]);
+                seq[b] = alt_of(seq[b]);
+                return rec(&name, 1, 0, &seq, forward_or_reverse, 0);
+            }
+            let gap = if i % 4 < 2 { a } else { b };
+            seq.remove(gap);
+            let mut record = rec(&name, 1, 0, &seq, forward_or_reverse, 0);
+            let cigar = CigarString(vec![
+                Cigar::Match(gap as u32), Cigar::Del(1),
+                Cigar::Match((REF_LEN - gap - 1) as u32),
+            ]);
+            record.set(name.as_bytes(), Some(&cigar), &seq, &vec![30; seq.len()]);
+            record
+        }).collect();
+        let (calls, summary) = rescue(&write_bam("callable_gaps", &records), &reference, "chrM").unwrap();
+        assert_eq!(summary.candidates, 2);
+        assert_eq!(summary.pairs_tested, 1);
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn recheck_drops_stale_pairs_and_uses_a_surviving_partner() {
+        let candidates = vec![link(199, "A", "C"), link(399, "G", "T"), link(699, "C", "A")];
+        let names: Vec<_> = candidates.iter().map(LinkCall::name).collect();
+        let molecules: Vec<_> = (0..N_READS).map(|i| format!("r{i}")).collect();
+        let strands = molecules.iter().enumerate().map(|(i, r)| (r.clone(), i % 2 == 1)).collect();
+        let evidence = RescueEvidence {
+            candidates,
+            pairs: vec![(0, 1, 40, 50.0, -60.0), (0, 2, 40, 50.0, -55.0)],
+            strands,
+        };
+        let cover = names.iter().map(|n| (n.clone(), molecules.iter().cloned().collect())).collect();
+        let mut alt: HashMap<_, Vec<_>> = names.iter().map(|n| (
+            n.clone(), molecules[..40].iter().map(|r| serde_json::json!(r)).collect()
+        )).collect();
+        assert_eq!(evidence.recheck(&alt, &cover).len(), 3);
+        alt.insert(names[1].clone(), vec![serde_json::json!(molecules[0])]);
+        let accepted = evidence.recheck(&alt, &cover);
+        assert_eq!(accepted.len(), 2);
+        assert_eq!(accepted[0].partner_name, names[2]);
+        assert_eq!(accepted[1].partner_name, names[0]);
+        alt.insert(names[2].clone(), molecules[40..80].iter().map(|r| serde_json::json!(r)).collect());
+        assert!(evidence.recheck(&alt, &cover).is_empty());
     }
 
     #[test]
@@ -734,7 +773,7 @@ mod tests {
         ];
         let links = vec![link(199, "A", "G"), link(400, "T", "C"), link(699, "C", "T")];
         let (merged, new_calls) = merge_link_calls(&graph, &links);
-        assert_eq!(new_calls, vec![link(400, "T", "C")]);
+        assert_eq!(new_calls.added, vec![link(400, "T", "C")]);
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].filter, None);
         assert_eq!(merged[1].filter, None, "linked filtered SNV gets FILTER cleared");
@@ -742,17 +781,20 @@ mod tests {
 
         let path = tmp_dir("vcf").join("out.vcf");
         let coverage: HashMap<usize, usize> = [(199, 100), (699, 100), (799, 100)].into_iter().collect();
-        write_vcf(&merged, VariantCoverage::Graph(&coverage), &path, "s1", "chrM", REF_LEN, 0.015, true, Some(&new_calls), &std::collections::HashSet::new()).unwrap();
+        write_vcf(&merged, &coverage, &path, "s1", "chrM", REF_LEN, 0.015, true, Some(&new_calls), &std::collections::HashSet::new()).unwrap();
         let vcf = std::fs::read_to_string(&path).unwrap();
         assert!(vcf.contains("##INFO=<ID=LINK,"), "{vcf}");
         let body: Vec<&str> = vcf.lines().filter(|l| !l.starts_with('#')).collect();
         let pos: Vec<&str> = body.iter().map(|l| l.split('\t').nth(1).unwrap()).collect();
         assert_eq!(pos, vec!["200", "401", "700", "800"], "{vcf}");
-        assert_eq!(body[1], "chrM\t401\t.\tT\tC\t.\tPASS\tDP=1000;LINK=m.901C>T,-14.50\tGT:AD:HF\t1:12:0.012");
-        assert!(body[2].contains("\tPASS\t"), "{}", body[2]);
+        assert_eq!(body[1], "chrM\t401\t.\tT\tC\t.\tPASS\tDP=1000;LINKAGE_RESCUED;LINK=m.901C>T,-14.50\tGT:AD:HF\t1:12:0.012");
+        assert!(body[2].contains("\tPASS\tDP=100;LINKAGE_RESCUED;LINK=m.901C>T,-14.50\t"), "{}", body[2]);
+        assert!(vcf.contains("##INFO=<ID=LINKAGE_RESCUED,Number=0,Type=Flag,"));
+        assert!(!body[0].contains(";LINK"));
+        assert!(!body[3].contains(";LINK"));
 
         // Without a linkage run the header has no LINK line.
-        write_vcf(&merged, VariantCoverage::Graph(&coverage), &path, "s1", "chrM", REF_LEN, 0.015, true, None, &std::collections::HashSet::new()).unwrap();
+        write_vcf(&merged, &coverage, &path, "s1", "chrM", REF_LEN, 0.015, true, None, &std::collections::HashSet::new()).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("ID=LINK"));
     }
 }

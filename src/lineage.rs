@@ -361,15 +361,21 @@ pub struct RawMatrix {
     pub data: Vec<Vec<Option<u8>>>,
 }
 
-/// Read the first valid HF for each PASS allele, including fixed alleles.
-pub fn parse_vcf(vcf_path: &str) -> Result<HfMap> {
+/// Read the first valid HF for each PASS allele and the reference name from the header.
+fn parse_vcf(vcf_path: &str) -> Result<(HfMap, Option<String>)> {
     let mut reader = Reader::from_path(vcf_path)
         .with_context(|| format!("Cannot read VCF: {vcf_path}"))?;
+    use rust_htslib::bcf::header::HeaderRecord;
+    let headers = reader.header().header_records();
+    let reference_name = headers.iter().find_map(|record| match record {
+        HeaderRecord::Generic { key, value } if key == "reference" => Some(value.clone()),
+        _ => None,
+    });
     // `call` writes this only when indels were left-aligned.
-    let left_aligned = reader.header().header_records().iter().any(|rec| {
+    let left_aligned = headers.iter().any(|rec| {
         matches!(
             rec,
-            rust_htslib::bcf::header::HeaderRecord::Generic { key, .. }
+            HeaderRecord::Generic { key, .. }
                 if key == "HimitoNormalization"
         )
     });
@@ -422,7 +428,7 @@ pub fn parse_vcf(vcf_path: &str) -> Result<HfMap> {
             }
         }
     }
-    Ok(map)
+    Ok((map, reference_name))
 }
 
 /// How a variant's heteroplasmic frequency is judged during matrix filtering.
@@ -871,12 +877,14 @@ pub fn write_haplotype_map(hap_matrix: &HaplotypeMatrix, path: &str) -> Result<(
     let mut w = BufWriter::new(
         File::create(path).with_context(|| format!("Cannot create {path}"))?,
     );
-    writeln!(w, "haplotype_id\tn_mutations\tn_reads\tread_name")?;
+    writeln!(w, "haplotype_id\tn_mutations\tn_reads\tread_name\tvariants")?;
     for hap in &hap_matrix.haplotypes {
-        let n_mut: usize = hap.profile.iter().filter_map(|&b| b).map(usize::from).sum();
+        let variants: Vec<_> = hap_matrix.variants.iter().zip(&hap.profile)
+            .filter_map(|(name, &call)| (call == Some(1)).then_some(name.as_str()))
+            .collect();
         let readlist = hap.reads.join(",");
         assert_eq!(hap.count, hap.reads.len());
-        writeln!(w, "{}\t{n_mut}\t{}\t{readlist}", hap.id, hap.count)?;
+        writeln!(w, "{}\t{}\t{}\t{readlist}\t{}", hap.id, variants.len(), hap.count, variants.join(","))?;
 
     }
     // Always represent the ancestral haplotype (the tree root: no heteroplasmic variants).
@@ -885,7 +893,7 @@ pub fn write_haplotype_map(hap_matrix: &HaplotypeMatrix, path: &str) -> Result<(
         .iter()
         .any(|h| !h.profile.iter().any(|&b| b == Some(1)));
     if !has_ancestral {
-        writeln!(w, "Hroot\t0\t0\t")?;
+        writeln!(w, "Hroot\t0\t0\t\t")?;
     }
     Ok(())
 }
@@ -934,22 +942,31 @@ pub fn start(
     info!("SCITE fp={fp_rate}, fn={fn_rate}, hp_fp={}, hp_fn={}", hp_rates.0, hp_rates.1);
 
     // ── Step 1: decide how HF is judged, then filter the binary matrix ────────
-    let hf = match vcf_file {
+    let (hf, reference_name) = match vcf_file {
         Some(path) => {
             info!("[1/4] Parsing VCF: {}", path);
-            HfFilter::FromVcf { map: parse_vcf(path)?, min: min_hf, max: max_hf }
+            let (map, reference_name) = parse_vcf(path)?;
+            (HfFilter::FromVcf { map, min: min_hf, max: max_hf }, reference_name)
         }
         None => {
             info!("[1/4] No VCF provided; HF recomputed from the matrix itself.");
-            HfFilter::FromMatrix { min: min_hf, max: max_hf }
+            (HfFilter::FromMatrix { min: min_hf, max: max_hf }, None)
         }
     };
 
     info!("[1/4] Loading and filtering matrix: {}", matrix_file);
-    let raw = read_raw_matrix(
+    let mut raw = read_raw_matrix(
         File::open(matrix_file)
             .with_context(|| format!("Cannot read matrix CSV: {matrix_file}"))?,
     )?;
+    // Older caller outputs can contain the reference path as a synthetic molecule.
+    let reference_name = reference_name.as_deref().unwrap_or("chrM");
+    if let Some(column) = raw.reads.iter().position(|read| read == reference_name || read == "chrM") {
+        raw.reads.remove(column);
+        for row in &mut raw.data {
+            row.remove(column);
+        }
+    }
     let homoplasmic = hf.homoplasmic_variants(&raw);
     // Only copy the full matrix when constructing collapsed tract alleles.
     let collapsed;
@@ -1146,7 +1163,7 @@ mod tests {
     #[test]
     fn write_haplotype_map_adds_a_synthetic_root_only_without_an_ancestral_haplotype() {
         let path = std::env::temp_dir().join("himito_test_hapmap.tsv");
-        for (profile, rows) in [("1", "H0000\t1\t2\tr1,r2\nHroot\t0\t0\t\n"), ("0", "H0000\t0\t2\tr1,r2\n")] {
+        for (profile, rows) in [("1", "H0000\t1\t2\tr1,r2\tm.100A>G\nHroot\t0\t0\t\t\n"), ("0", "H0000\t0\t2\tr1,r2\t\n")] {
             let hap_matrix = HaplotypeMatrix {
                 variants: vec!["m.100A>G".to_string()],
                 haplotypes: vec![Haplotype {
@@ -1159,7 +1176,7 @@ mod tests {
             write_haplotype_map(&hap_matrix, path.to_str().unwrap()).unwrap();
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
-                format!("haplotype_id\tn_mutations\tn_reads\tread_name\n{rows}")
+                format!("haplotype_id\tn_mutations\tn_reads\tread_name\tvariants\n{rows}")
             );
         }
         std::fs::remove_file(&path).ok();
@@ -1227,7 +1244,7 @@ mod tests {
              chrM\t200\t.\tC\tT\t.\tPASS\t.\tHF\t0.9\n\
              chrM\t100\t.\tA\tG\t.\tPASS\t.\tHF\t0.99\n",
         );
-        let map = parse_vcf(path.to_str().unwrap()).unwrap();
+        let (map, _) = parse_vcf(path.to_str().unwrap()).unwrap();
         std::fs::remove_file(&path).ok();
 
         assert_eq!(map.get("m.100A>G").copied(), Some(0.3_f32 as f64));
@@ -1317,7 +1334,7 @@ mod tests {
         assert!(matrix.contains("m.600A>G,1,1,1,1"));
         assert!(matrix.contains("m.100A>G"));
         assert!(matrix.contains("m.16189T>C"));
-        for suffix in [".cleaned_matrix_all_variants.csv", ".molecule_summary.tsv", ".mutation_tree.tsv", ".read_lineage.nwk"] {
+        for suffix in [".cleaned_matrix_all_variants.csv", ".cleaned_haplotype_map.tsv", ".mutation_tree.tsv", ".read_lineage.nwk"] {
             let text = std::fs::read_to_string(format!("{prefix}{suffix}")).unwrap();
             for excluded in ["m.300A>AC", "m.400AT>A", "m.500AC>GT"] {
                 assert!(!text.contains(excluded), "{excluded} in {suffix}");
@@ -1377,6 +1394,34 @@ mod tests {
         assert_eq!(report["zero_fallback_changes"]["observed_alt_to_ref"], 1);
         assert_eq!(report["homoplasmic_changes"]["missing_to_alt"], 1);
         assert!(report["model"]["log_likelihood_per_observed_call"].is_null());
+    }
+
+    #[test]
+    fn legacy_reference_columns_are_excluded_before_lineage_inference() {
+        let dir = std::env::temp_dir().join(format!("himito_fixed_reference_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vcf = write_vcf(
+            "himito_fixed_reference.vcf",
+            "##reference=mito_ref\n",
+            "chrM\t100\t.\tA\tG\t.\tPASS\t.\tHF\t1.0\n",
+        );
+        let matrix = dir.join("in.csv");
+        let prefix = dir.join("out");
+        let prefix = prefix.to_str().unwrap();
+
+        for (reference, vcf_path) in [("chrM", None), ("mito_ref", vcf.to_str())] {
+            let reads = (1..=20).map(|i| format!("r{i}")).collect::<Vec<_>>().join(",");
+            let header = format!("variant,{reads},{reference}\n");
+            let calls = ",1".repeat(20);
+            std::fs::write(&matrix, format!("{header}m.100A>G{calls},0\n")).unwrap();
+            start(matrix.to_str().unwrap(), vcf_path, 0.01, 1.0, 0.01, 0.1, (0.01, 0.1),
+                &[], true, 20, 1, false, prefix).unwrap();
+            for suffix in ["cleaned_matrix_all_variants.csv", "cleaned_matrix_including_non_snvs.csv"] {
+                let output = std::fs::read_to_string(format!("{prefix}.{suffix}")).unwrap();
+                assert_eq!(output, format!("variant,{reads}\nm.100A>G{calls}\n"));
+            }
+        }
+        std::fs::remove_file(vcf).ok();
     }
 
     #[test]

@@ -19,7 +19,7 @@ Options:
           [possible values: pacbio, ont-r9, ont-r10, ont-denoised]
 
   -o, --output-prefix <OUTPUT_PREFIX>
-          output prefix; writes <prefix>.haplotype_map.tsv and the trees
+          output prefix; writes <prefix>.cleaned_haplotype_map.tsv and the trees
 
       --min-hf <MIN_HF>
           minimum heteroplasmic frequency (inclusive) of a variant

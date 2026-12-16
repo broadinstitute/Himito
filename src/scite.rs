@@ -864,22 +864,6 @@ pub fn write_raw_variant_cooccurrence(matrix: &BinaryMatrix, path: &str) -> Resu
     write_cooccurrence(&matrix.variants, matrix.reads.len(), |v, r| matrix.data[v][r], path)
 }
 
-pub fn write_molecule_summary(matrix: &CleanedMatrix, path: &str) -> Result<()> {
-    let mut w = BufWriter::new(File::create(path).with_context(|| format!("Cannot create {path}"))?);
-    writeln!(w, "read_name\tn_variants\tvariants")?;
-    for (r_idx, read) in matrix.reads.iter().enumerate() {
-        let present: Vec<&str> = matrix
-            .variants
-            .iter()
-            .enumerate()
-            .filter(|(v_idx, _)| matrix.data[*v_idx][r_idx] == 1)
-            .map(|(_, name)| name.as_str())
-            .collect();
-        writeln!(w, "{read}\t{}\t{}", present.len(), present.join(","))?;
-    }
-    Ok(())
-}
-
 /// How much evidence pins the order of one parent→child edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdgeEvidence {
@@ -1488,7 +1472,6 @@ pub fn run_scite_pipeline(
 
     write_variant_cooccurrence(&cleaned, binary.variants.len(), &format!("{output_prefix}.variant_cooccurrence.tsv"))?;
     write_raw_variant_cooccurrence(binary, &format!("{output_prefix}.raw_variant_cooccurrence.tsv"))?;
-    write_molecule_summary(&cleaned, &format!("{output_prefix}.molecule_summary.tsv"))?;
     write_mutation_tree(&tree, &cleaned, &evidence, &format!("{output_prefix}.mutation_tree.tsv"))?;
 
     // Deduplicate the SCITE-cleaned reads into haplotypes for the lineage tree.
@@ -2278,13 +2261,6 @@ mod tests {
     }
 
     #[test]
-    fn write_molecule_summary_lists_variant_count_and_names_per_read() {
-        let matrix = small_cleaned_matrix();
-        let content = written("himito_test_write_molecule_summary.tsv", |p| write_molecule_summary(&matrix, p));
-        assert_eq!(content, "read_name\tn_variants\tvariants\nr1\t2\tA,B\nr2\t1\tB\n");
-    }
-
-    #[test]
     fn write_mutation_tree_lists_every_node_with_parent_and_attached_read_count() {
         let tree = MutationTree { n_mutations: 2, parent: vec![2, 0, 2] };
         let matrix = small_cleaned_matrix();
@@ -2481,7 +2457,7 @@ mod tests {
             data: (0..n_var).map(|i| (0..n_reads).map(|j| Some(u8::from(j > i && j <= n_var))).collect()).collect(),
         };
         let (_, prefix) = run_pipeline("65var", &matrix, false);
-        for suffix in [".variant_cooccurrence.tsv", ".molecule_summary.tsv", ".mutation_tree.tsv", ".read_lineage.nwk"] {
+        for suffix in [".variant_cooccurrence.tsv", ".mutation_tree.tsv", ".read_lineage.nwk"] {
             let path = format!("{prefix}{suffix}");
             assert!(std::path::Path::new(&path).exists(), "expected output file {path} to exist");
             std::fs::remove_file(&path).ok();

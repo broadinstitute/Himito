@@ -138,10 +138,18 @@ Required Parameters:
 - -o, --output-file <FILE>: Output VCF file
 
 Optional:
-- -b, --bam <FILE>: raw (pre-denoise) BAM of the same reads. For ONT, graph candidates
-  are re-genotyped before filtering. BAM calls supply ALT counts, callable depth, strand
-  and permutation evidence, and the pre- and post-filter matrices. `--input-bam` is an
-  alias. Without a BAM, calling and matrices use graph evidence.
+- -b, --bam <FILE>: raw (pre-denoise) BAM of the same reads. Both platforms use graph
+  counts and depth for calling and graph genotypes for permutation filtering. The BAM
+  supplies strand information, a recheck of strand-flagged indels, optional linkage rescue
+  and final read genotypes. `--input-bam` is an alias. Without a BAM, both matrices
+  use graph genotypes.
+- `--linkage-rescue` enables low-frequency SNV rescue in `call` and `quick-start`.
+  Rescue is off by default for PacBio and ONT. The `call` command requires
+  `--bam` when rescue is enabled. Himito rechecks each pair using molecules
+  with callable genotypes at both sites. The VCF INFO flag `LINKAGE_RESCUED`
+  marks newly added SNVs and filtered graph SNVs promoted to PASS. Both carry
+  `LINK` with the partner allele and log10 hypergeometric p-value. SNVs that
+  already passed remain unmarked.
 
 Advanced options are hidden from `-h` and listed by `--help`: `-k`, `-m`, `-v`, `-p`, `-f`,
 `--strand-bias-threshold`, `--indel-false-threshold`, `--permutation-frequency-threshold`,
@@ -353,7 +361,7 @@ Many outputs share the same basename you pass with `-o` / `--output-prefix` (`qu
 | `.bed` | Methylation summary (`methyl` / `quick-start`) |
 | `.raw_matrix.csv`, `.matrix.csv` | Per-read variant support matrices written next to the VCF basename (`call` / `quick-start`) |
 
-The **matrix CSV** has header `variant`, then one column per read name. Each row is a variant identifier. A cell contains `1` for ALT, `0` for a callable non-ALT genotype, or is empty for a missing genotype. `.raw_matrix.csv` is produced before permutation-based filtering. `.matrix.csv` matches the variants retained in the final VCF. With a BAM, ONT uses the same BAM-derived genotypes for calling, permutation and both matrices. PacBio uses graph genotypes for calling, permutation and `.raw_matrix.csv`, and re-genotypes the retained variants from the BAM for `.matrix.csv`.
+The **matrix CSV** has header `variant`, then one column per read name. Each row is a variant identifier. A cell contains `1` for ALT, `0` for a callable non-ALT genotype, or is empty for a missing genotype. `.raw_matrix.csv` is produced before permutation-based filtering. `.matrix.csv` matches the variants retained in the final VCF. For both ONT and PacBio, `.raw_matrix.csv` contains graph genotypes. With a BAM, Himito re-genotypes sites after permutation filtering and rechecks linkage candidates against these genotypes. Counts in the final matrix can differ from graph-derived VCF counts.
 
 ### Graph Files (.gfa)
 - Contains the mitochondrial genome graph structure

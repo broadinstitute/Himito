@@ -116,6 +116,10 @@ enum Commands {
         #[clap(long, value_parser, default_value_t = 0.05, hide_short_help = true)]
         strand_bias_threshold: f64,
 
+        /// Minimum BAM base quality for SNV frequencies (ont-denoised: 20, others: 0; 0 uses graph counts)
+        #[clap(long, value_parser = clap::value_parser!(u8).range(0..=93))]
+        snv_min_base_quality: Option<u8>,
+
         /// indels below this HF are flagged Potential_Artifact (preset by data type)
         #[clap(long, value_parser, hide_short_help = true)]
         indel_false_threshold: Option<f64>,
@@ -328,6 +332,10 @@ enum Commands {
         /// p-value cutoff of the strand-bias filter (only used with --bam)
         #[clap(long, value_parser, default_value_t = 0.01, hide_short_help = true)]
         strand_bias_threshold: f64,
+
+        /// Minimum BAM base quality for SNV frequencies (ont-denoised: 20, others: 0; 0 uses graph counts)
+        #[clap(long, value_parser = clap::value_parser!(u8).range(0..=93))]
+        snv_min_base_quality: Option<u8>,
 
         /// indels below this HF are flagged Potential_Artifact (preset by data type)
         #[clap(long, value_parser, hide_short_help = true)]
@@ -604,6 +612,7 @@ fn main() {
             heteroplasmic_frequency_threshold,
             maximal_mt_depth,
             strand_bias_threshold,
+            snv_min_base_quality,
             indel_false_threshold,
             permutation_frequency_threshold,
             permutation_rounds,
@@ -633,13 +642,18 @@ fn main() {
             
             // ont-denoised builds the graph from a denoised copy of the mt BAM (indel correction on).
             let mut build_bam = mt_output.clone();
+            let mut call_type = data_type.as_str();
             if data_type == "ont-denoised" {
                 let denoised = output_prefix.with_extension("mt.denoised.bam");
                 let iopts = denoise_indel::IndelOpts { enabled: true, ..Default::default() };
                 // `denoise_keep_vaf` is the denoiser's own keep threshold, not `vaf_threshold`.
                 match denoise::start(&mt_output, &denoised, &reference_path, &data_type, denoise_keep_vaf, &iopts, None) {
                     Ok(()) => build_bam = denoised,
-                    Err(e) => eprintln!("Warning: denoise failed ({e:#}); falling back to raw mt BAM."),
+                    Err(e) => {
+                        // A raw graph must retain SNV permutation testing.
+                        call_type = "ont-r10";
+                        eprintln!("Warning: denoise failed ({e:#}); using raw mt BAM and ont-r10 calling.");
+                    }
                 }
             }
 
@@ -658,12 +672,13 @@ fn main() {
                 &vcf_output,
                 &sample_id,
                 vaf_threshold,
-                &data_type,
+                call_type,
                 p_value_threshold,
                 frequency_threshold,
                 // Raw mt BAM, not build_bam (denoise turns uncertain ALTs into REF).
                 Some(&mt_output),
                 strand_bias_threshold,
+                snv_min_base_quality,
                 indel_false_threshold,
                 permutation_frequency_threshold,
                 permutation_rounds,
@@ -753,6 +768,7 @@ fn main() {
             frequency_threshold,
             bam,
             strand_bias_threshold,
+            snv_min_base_quality,
             indel_false_threshold,
             permutation_frequency_threshold,
             permutation_rounds,
@@ -761,6 +777,10 @@ fn main() {
             no_linkage_rescue: _,
             indel_linked_min_hf,
         } => {
+            if bam.is_none() && snv_min_base_quality.unwrap_or(0) > 0 {
+                eprintln!("--snv-min-base-quality requires --bam for a positive cutoff");
+                std::process::exit(2);
+            }
             let left_align = !no_left_align;
             let (p_value_threshold, frequency_threshold, permutation_frequency_threshold) =
                 call::resolve_thresholds(&data_type, p_value_threshold, frequency_threshold, permutation_frequency_threshold);
@@ -779,6 +799,7 @@ fn main() {
                 frequency_threshold,
                 bam.as_deref(),
                 strand_bias_threshold,
+                snv_min_base_quality,
                 indel_false_threshold,
                 permutation_frequency_threshold,
                 permutation_rounds,

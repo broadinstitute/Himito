@@ -566,7 +566,7 @@ fn filter_vcf_record(
 #[derive(Default)]
 pub(crate) struct RescuedCalls {
     pub(crate) added: Vec<LinkCall>,
-    // Keep graph counts for promoted SNVs and attach only their linkage evidence.
+    // Promoted SNVs use the same counts as other graph calls, plus linkage evidence.
     promoted: HashMap<String, LinkCall>,
 }
 
@@ -630,6 +630,7 @@ pub(crate) fn write_vcf(
     indel_false_threshold: f64,
     left_align: bool,
     links: Option<&RescuedCalls>,
+    snv_counts: Option<&SnvCounts>,
     indel_artifact_exempt: &HashSet<String>,
 ) -> std::io::Result<()> {
     let mut file = File::create(Path::new(output_file))?;
@@ -707,10 +708,13 @@ pub(crate) fn write_vcf(
         }
         let name = generate_variant_name(&variant);
         let skip = indel_artifact_exempt.contains(&name);
+        // An indel can share a coverage key with an SNV. Never overwrite the graph depth.
+        let depth = snv_counts.and_then(|c| c.counts(&variant)).map(|(_, dp)| dp)
+            .unwrap_or_else(|| coverage.get(&variant.pos).copied().unwrap_or(0));
         writeln!(
             file,
             "{}",
-            format_vcf_record(&variant, coverage.get(&variant.pos).copied().unwrap_or(0), indel_false_threshold, skip,
+            format_vcf_record(&variant, depth, indel_false_threshold, skip,
                 links.and_then(|r| r.promoted.get(&name)))
         )?;
     }
@@ -1739,6 +1743,11 @@ fn permutation_test(
 
         let is_snp = is_snp_variant(current_variant);
 
+        // Denoised ONT SNVs remain partners for indels, but are not tested themselves.
+        if data_type == "ont-denoised" && is_snp {
+            return false;
+        }
+
         // Jaccard co-occurrence penalizes variants on the majority lineage, so exempt high-HF, high-AC variants.
         if is_snp
             && current_variant.filter.is_none()
@@ -1817,6 +1826,56 @@ pub fn resolve_vaf(data_type: &str, explicit: Option<f32>) -> f32 {
     explicit.unwrap_or(if data_type == "pacbio" { 0.002 } else { 0.01 })
 }
 
+fn snv_cutoff(platform: &str, explicit: Option<u8>) -> u8 {
+    explicit.unwrap_or(if platform == "ont-denoised" { 20 } else { 0 })
+}
+
+/// Raw aligned bases for VCF frequencies only. Read genotyping still uses local alignment.
+pub(crate) struct SnvCounts(Vec<[usize; 4]>);
+
+impl SnvCounts {
+    fn from_bam(path: &Path, contig: &str, len: usize, cutoff: u8) -> anyhow::Result<Self> {
+        let mut bam = BamReader::from_path(path)?;
+        let tid = bam.header().tid(contig.as_bytes())
+            .ok_or_else(|| anyhow::anyhow!("missing contig {contig} in {}", path.display()))?;
+        let mut counts = vec![[0; 4]; len];
+        for record in bam.records() {
+            let rec = record?;
+            // Match mpileup -A -B -x: ignore unmapped, secondary, QC-failed and duplicate reads.
+            if rec.tid() != tid as i32 || rec.flags() & 0x704 != 0 || rec.seq_len() == 0 {
+                continue;
+            }
+            let seq = rec.seq();
+            let qual = rec.qual();
+            for [q, r] in rec.aligned_pairs() {
+                let i = q as usize;
+                if qual[i] == 255 || qual[i] < cutoff {
+                    continue;
+                }
+                if let Some(row) = counts.get_mut(r as usize) {
+                    if let Some(b) = b"ACGT".iter().position(|&b| b == seq[i]) {
+                        row[b] += 1;
+                    }
+                }
+            }
+        }
+        Ok(Self(counts))
+    }
+
+    fn counts(&self, v: &Variant) -> Option<(usize, usize)> {
+        if v.variant_type != "SNP" || !is_snp_variant(v) {
+            return None;
+        }
+        let row = self.0.get(v.pos)?;
+        let idx = b"ACGT".iter().position(|&b| b == v.alt_allele.as_bytes()[0].to_ascii_uppercase())?;
+        Some((row[idx], row.iter().sum()))
+    }
+
+    fn passes(&self, v: &Variant, min_hf: f32) -> bool {
+        self.counts(v).map_or(true, |(ac, dp)| ac > 0 && ac as f32 / dp as f32 >= min_hf)
+    }
+}
+
 pub fn start(
     graph_file: &PathBuf,
     fasta_reference: &PathBuf,
@@ -1831,6 +1890,7 @@ pub fn start(
     // Raw (pre-denoise) BAM of the same reads: strand map, linkage rescue and the matrix.
     bam: Option<&Path>,
     strand_bias_threshold: f64,
+    snv_min_base_quality: Option<u8>,
     indel_false_threshold: f64,
     permutation_frequency_threshold: f64,
     permutation_rounds: usize,
@@ -1915,7 +1975,17 @@ pub fn start(
             }
         }
     });
-    let genotypes = bam.map(|path| {
+    let cutoff = snv_cutoff(data_type, snv_min_base_quality);
+    let snv_counts = if cutoff == 0 {
+        None
+    } else if let Some(path) = bam {
+        Some(SnvCounts::from_bam(path, &ref_header, ref_seq.len(), cutoff)
+            .unwrap_or_else(|e| { eprintln!("SNV recount failed: {e}"); std::process::exit(1) }))
+    } else {
+        eprintln!("Warning: no BAM for SNV quality recount; using graph frequencies.");
+        None
+    };
+    let mut genotypes = bam.map(|path| {
         let mut sites = permu_filtered_var.clone();
         if let Some(evidence) = &evidence {
             let mut names: HashSet<_> = sites.iter().map(generate_variant_name).collect();
@@ -1929,13 +1999,35 @@ pub fn start(
         let max_ed = if is_ont(data_type) { GENOTYPE_MAX_ED_ONT } else { u32::MAX };
         genotype_from_bam(path, ref_seq.as_bytes(), &ref_header, &sites, max_ed, is_ont(data_type))
     });
+    // Disallow a below-floor SNV as either endpoint, even if another partner survives.
+    if let (Some(counts), Some(ev), Some((_, cover))) = (&snv_counts, &evidence, &mut genotypes) {
+        for v in ev.candidates().iter().map(link_variant) {
+            if !counts.passes(&v, hf_threshold) {
+                cover.remove(&generate_variant_name(&v));
+            }
+        }
+    }
     // Recheck links against exactly the calls used for the final matrix.
     let link_calls = evidence.as_ref().zip(genotypes.as_ref())
         .map(|(evidence, (reads, cover))| evidence.recheck(reads, cover));
-    let (permu_filtered_var, new_links) = match &link_calls {
+    let (mut permu_filtered_var, mut new_links) = match &link_calls {
         Some(calls) => merge_link_calls(&permu_filtered_var, calls),
         None => (permu_filtered_var, RescuedCalls::default()),
     };
+    if let Some(counts) = &snv_counts {
+        permu_filtered_var.retain_mut(|v| {
+            if let Some((ac, _)) = counts.counts(v) {
+                v.allele_count = ac;
+            }
+            counts.passes(v, hf_threshold)
+        });
+        for link in &mut new_links.added {
+            if let Some((ac, dp)) = counts.counts(&link_variant(link)) {
+                link.ac = ac as u32;
+                link.dp = dp as u32;
+            }
+        }
+    }
     for l in &new_links.added {
         println!(
             "LINK m.{}{}>{} AC {} DP {} ({}/{}) partner {} shared {} enrich {:.1} log10p {:.2}",
@@ -1965,6 +2057,7 @@ pub fn start(
         indel_false_threshold,
         left_align,
         link_calls.as_ref().map(|_| &new_links),
+        snv_counts.as_ref(),
         &indel_artifact_exempt,
     );
     let output = output_file.with_extension("matrix.csv");
@@ -2110,7 +2203,7 @@ mod tests {
     // ---- permutation test ----
 
     #[test]
-    fn permutation_test_rejects_a_scattered_snp_except_on_pacbio() {
+    fn permutation_test_platform_exemptions() {
         // A SNP and an indel carried by the same 3 of 30 reads, and a SNP scattered over 3 other reads.
         let variants = vec![snp(100, "A", 3), var(200, "TT", "T", 3), snp(300, "G", 3)];
         let mut matrix = Array2::<f64>::zeros((3, 30));
@@ -2120,13 +2213,27 @@ mod tests {
         }
         let coverage: HashMap<usize, usize> = variants.iter().map(|v| (v.pos, 30)).collect();
         let artifact = generate_variant_name(&variants[2]);
-        // Denoising leaves systematic error behind, so ont-denoised tests SNPs; PacBio SNPs are exempt.
-        for (data_type, artifact_kept) in [("ont-denoised", false), ("pacbio", true)] {
+        // Denoised ONT exempts SNPs but raw ONT does not.
+        for (data_type, artifact_kept) in [("ont-denoised", true), ("ont-r10", false), ("ont-r9", false), ("pacbio", true)] {
             let (kept, _) = permutation_test(&matrix, 0.5, 0.9, 200, &variants, &coverage, 0.9, data_type, resolve_indel_false_threshold(data_type, None), None);
             let names: Vec<String> = kept.iter().map(generate_variant_name).collect();
             assert_eq!(names.contains(&artifact), artifact_kept, "{data_type}");
             assert_eq!(names.len(), 2 + artifact_kept as usize, "{data_type}: the lineage pair survives");
         }
+    }
+
+    #[test]
+    fn denoised_ont_still_tests_indels_against_exempt_snvs() {
+        let variants = vec![snp(100, "A", 3), var(200, "TT", "T", 3)];
+        let coverage = [(100, 30), (200, 30)].into_iter().collect();
+        let mut matrix = Array2::<f64>::zeros((2, 30));
+        matrix.slice_mut(s![0, 0..3]).fill(1.0);
+        matrix.slice_mut(s![1, 10..13]).fill(1.0);
+        let (kept, _) = permutation_test(
+            &matrix, 0.01, 0.2, 200, &variants, &coverage, 0.7, "ont-denoised", 0.15, None,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].pos, 100);
     }
 
     #[test]
@@ -2137,7 +2244,7 @@ mod tests {
         let mut matrix = Array2::<f64>::zeros((2, 10));
         matrix.slice_mut(s![.., ..9]).fill(1.0);
         let coverage: HashMap<usize, usize> = [(100, 100), (200, 100)].into_iter().collect();
-        let (kept, _) = permutation_test(&matrix, 0.5, 0.5, 16, &variants, &coverage, 0.7, "ont-denoised", 0.015, None);
+        let (kept, _) = permutation_test(&matrix, 0.5, 0.5, 16, &variants, &coverage, 0.7, "ont-r10", 0.015, None);
         assert_eq!(kept.len(), 2, "an untested variant must be kept, not dropped");
     }
 
@@ -2362,7 +2469,7 @@ mod tests {
     fn ont_permutation_outcomes_are_pinned() {
         // Lineage A (AC 20), lineage B (AC 6), an adjacent error pair, a scattered SNP, a 1 bp deletion and an
         // AC-30 SNP on reads no other row uses, all at depth 6500. The scattered and AC-30 SNPs look like the
-        // null (p ~ 1) and are rejected; every other row sits at the p floor.
+        // null (p ~ 1) and are rejected on raw ONT only. Every other row sits at the p floor.
         let variants = vec![
             snp(1000, "A", 20), snp(3000, "A", 20), snp(5000, "A", 20), snp(7000, "C", 6), snp(9000, "C", 6),
             snp(11000, "G", 3), snp(11001, "G", 3), snp(13000, "A", 3), var(15000, "TT", "T", 10), snp(17000, "C", 30),
@@ -2381,7 +2488,11 @@ mod tests {
         for dt in ["ont-r9", "ont-r10", "ont-denoised"] {
             let (kept, _) = permutation_test(&matrix, 0.01, 0.2, 1000, &variants, &coverage, 0.7, dt, 0.015, None);
             let kept: Vec<usize> = kept.iter().map(|v| v.pos).collect();
-            assert_eq!(kept, vec![1000, 3000, 5000, 7000, 9000, 11000, 11001, 15000], "{dt}");
+            if dt == "ont-denoised" {
+                assert_eq!(kept, variants.iter().map(|v| v.pos).collect::<Vec<_>>());
+            } else {
+                assert_eq!(kept, vec![1000, 3000, 5000, 7000, 9000, 11000, 11001, 15000], "{dt}");
+            }
             let partners = partners_of(&tested, &variants, &coverage, dt);
             let outcomes = adaptive_permutation(&matrix, &tested, &partners, &names, 1000, 0.01);
             let got: Vec<(u32, u32)> = outcomes.iter().map(|o| (o.exceed, o.draws)).collect();
@@ -2602,7 +2713,7 @@ mod tests {
         for left_align in [true, false] {
             let path = std::env::temp_dir().join(format!("himito_left_align_{left_align}_{}.vcf", std::process::id()));
             let coverage: HashMap<usize, usize> = [(5, 30)].into_iter().collect();
-            write_vcf(&[del_at(HOMOPOLYMER_REF, 5, 1, 3)], &coverage, &path, "s1", "chrM", 10, 0.1, left_align, None, &HashSet::new()).unwrap();
+            write_vcf(&[del_at(HOMOPOLYMER_REF, 5, 1, 3)], &coverage, &path, "s1", "chrM", 10, 0.1, left_align, None, None, &HashSet::new()).unwrap();
             let vcf = std::fs::read_to_string(&path).unwrap();
             assert_eq!(vcf.contains("##HimitoNormalization=left-aligned"), left_align);
         }
@@ -2698,6 +2809,39 @@ mod tests {
     /// GENO_REF[30] == 'A': m.31A>T.
     fn geno_snp() -> Variant {
         var(30, "A", "T", 5)
+    }
+
+    #[test]
+    fn quality_cutoff_is_platform_specific_and_overridable() {
+        assert_eq!(snv_cutoff("ont-denoised", None), 20);
+        for platform in ["ont-r9", "ont-r10", "pacbio"] {
+            assert_eq!(snv_cutoff(platform, None), 0);
+        }
+        assert_eq!(snv_cutoff("ont-denoised", Some(30)), 30);
+        assert_eq!(snv_cutoff("ont-denoised", Some(0)), 0);
+    }
+
+    #[test]
+    fn snv_quality_counts_are_inclusive_and_ignore_gaps_and_missing_qualities() {
+        let path = std::env::temp_dir().join(format!("himito_quality_{}.sam", std::process::id()));
+        let mut sam = String::from("@HD\tVN:1.6\n@SQ\tSN:chrM\tLN:60\n");
+        for (i, (flag, cigar, seq, quality)) in [
+            (0, "1M", "T", "5"), (16, "1M", "A", "?"), (0, "1M", "T", "4"),
+            (0, "1M", "T", "*"), (0, "1M", "N", "I"), (1024, "1M", "T", "I"),
+            (0, "1M1D1M", "TT", "II"), (0, "1M1N1M", "TT", "II"),
+        ].iter().enumerate() {
+            let pos = if cigar.len() == 2 { 31 } else { 30 };
+            sam.push_str(&format!("r{i}\t{flag}\tchrM\t{pos}\t60\t{cigar}\t*\t0\t0\t{seq}\t{quality}\n"));
+        }
+        std::fs::write(&path, sam).unwrap();
+        let q20 = SnvCounts::from_bam(&path, "chrM", 60, 20).unwrap();
+        let q30 = SnvCounts::from_bam(&path, "chrM", 60, 30).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(q20.counts(&geno_snp()), Some((1, 2)));
+        assert_eq!(q30.counts(&geno_snp()), Some((0, 1)));
+        assert!(q20.passes(&geno_snp(), 0.5));
+        assert!(!q30.passes(&geno_snp(), 0.01));
+        assert_eq!(q20.counts(&var(30, "AC", "A", 3)), None);
     }
 
     fn geno_path(name: &str) -> PathBuf {

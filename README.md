@@ -70,7 +70,11 @@ indel spellings. See [call variants from graph](#call-variants-from-graph-defaul
 ```
 
 ### Update: Denoise ONT reads before graph construction
-For ONT R9 and R10 data, we recommend running Himito denoise to correct ONT reads in a BAM before graph construction. Denoising is a per-base model: it removes the *random* ONT error it can see, but leaves *systematic* error, which carries high base qualities, untouched. `ont-denoised` therefore keeps the ONT thresholds and the permutation co-occurrence test on SNPs (unlike `pacbio`, which exempts SNPs), and additionally makes the strand-bias filter **drop** strand-skewed low-VAF SNPs instead of only tagging them `FILTER=Strand_bias`. A call that is still strand-skewed after denoising has survived a filter designed to catch exactly that artifact, so it is discarded.
+For ONT R9 and R10 data, we recommend denoising reads before graph construction. With `-d ont-denoised`, Himito skips permutation testing for SNVs and still tests eligible indels. SNVs remain available as co-occurrence partners for indels. The caller still checks allele count, frequency and strand bias. With a BAM, it drops strand-biased SNVs below 10% heteroplasmy. Use this preset only for graphs built from denoised reads.
+
+With `-d ont-denoised`, `quick-start` and `call --bam` use Q20 or higher bases from the original BAM to recount SNVs after graph filtering. Use `--snv-min-base-quality 30` for Q30 or `--snv-min-base-quality 0` for graph counts. PacBio and raw ONT retain graph counts by default. Without a BAM, `call` uses graph counts and rejects explicit positive cutoffs.
+
+The recount updates SNV DP, AD and HF, and reapplies the configured HF floor (1% by default for ONT). Only aligned A/C/G/T bases with known qualifying quality contribute. Graph discovery, indel counts and per-read genotype scoring are unchanged. The graph allele-count threshold applies before recounting. A high cutoff can reduce sensitivity at low coverage.
 
 ```
 ./target/release/Himito denoise -i <mt_output_bam> -r <NC_012920.1.fasta> -d <ont-r10/ont-r9> -o <denoised_bam> 
@@ -108,7 +112,7 @@ Linkage rescue is off by default for PacBio and ONT. Add `--linkage-rescue`
 to `quick-start` or use `call --bam reads.bam --linkage-rescue` to enable it.
 The VCF INFO flag `LINKAGE_RESCUED` marks SNVs added or promoted to PASS by
 rescue. `LINK` records the partner allele and log10 p-value.
-Ambiguous BAM genotypes are missing. Graph VCF counts can therefore differ
+Ambiguous BAM genotypes are missing. VCF counts can therefore differ
 from counts in the final matrix.
 Without a BAM, both matrices come from the graph and BAM-based filters and
 linkage rescue are unavailable.

@@ -19,6 +19,8 @@ Options:
           output prefix for the BAM, GFA, VCF, matrix and BED outputs
       --maximal-mt-depth <MAXIMAL_MT_DEPTH>
           maximum mtDNA reads kept after downsampling [default: 50000]
+      --snv-min-base-quality <SNV_MIN_BASE_QUALITY>
+          Minimum BAM base quality for SNV frequencies (ont-denoised: 20, others: 0; 0 uses graph counts)
       --linkage-rescue
           enable read-linkage rescue of low-frequency SNVs (PacBio and ONT, default off)
   -h, --help

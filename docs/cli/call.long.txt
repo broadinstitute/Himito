@@ -51,6 +51,9 @@ Options:
           
           [default: 0.01]
 
+      --snv-min-base-quality <SNV_MIN_BASE_QUALITY>
+          Minimum BAM base quality for SNV frequencies (ont-denoised: 20, others: 0; 0 uses graph counts)
+
       --indel-false-threshold <INDEL_FALSE_THRESHOLD>
           indels below this HF are flagged Potential_Artifact (preset by data type)
 

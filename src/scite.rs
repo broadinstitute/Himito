@@ -1065,7 +1065,13 @@ pub fn write_read_lineage_newick(
     let children = tree.children_of();
     let mut haps_by_node: Vec<Vec<(String, usize)>> = vec![Vec::new(); tree.n_mutations + 1];
     for hap in &hap_matrix.haplotypes {
-        let (node, _ll) = best_attachment(&hap.profile, tree, rates);
+        // A cleaned haplotype is exactly one node's genotype; only a profile matching no node is re-scored.
+        let node = (0..=tree.n_mutations)
+            .find(|&node| {
+                let mask = tree.ancestor_mask(node);
+                hap.profile.iter().enumerate().all(|(v, &call)| call == Some(u8::from(mask.get(v))))
+            })
+            .unwrap_or_else(|| best_attachment(&hap.profile, tree, rates).0);
         haps_by_node[node].push((hap.id.clone(), hap.count));
     }
 

@@ -27,7 +27,7 @@ Options:
           [default: 0.01]
 
       --max-hf <MAX_HF>
-          maximum heteroplasmic frequency (exclusive); excludes fixed variants
+          maximum heteroplasmic frequency (exclusive, at most 0.95); excludes fixed variants
           
           [default: 0.95]
 

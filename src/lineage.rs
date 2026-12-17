@@ -467,6 +467,15 @@ impl HfFilter {
             HfFilter::FromMatrix { min, max } => freq >= *min && freq < max.min(HOMOPLASMY_HF),
         }
     }
+    /// Whether the frequency this filter judges `vid` by reaches the tree ceiling (`--max-hf`, at most 0.95).
+    fn above_ceiling(&self, vid: &str, freq: f64, tracts: &[crate::tracts::Tract]) -> bool {
+        match self {
+            HfFilter::FromVcf { map, max, .. } if !crate::tracts::is_tract_allele(vid, tracts) => {
+                map.get(vid).is_some_and(|&h| h as f32 >= max.min(HOMOPLASMY_HF) as f32)
+            }
+            HfFilter::FromVcf { max, .. } | HfFilter::FromMatrix { max, .. } => freq >= max.min(HOMOPLASMY_HF),
+        }
+    }
     fn homoplasmic_variants(&self, raw: &RawMatrix) -> BTreeSet<String> {
         match self {
             Self::FromVcf { map, .. } => map.iter()
@@ -497,25 +506,35 @@ pub fn read_raw_matrix<R: std::io::Read>(reader: R) -> Result<RawMatrix> {
     let mut rdr = csv::Reader::from_reader(reader);
     let headers = rdr.headers()?.clone();
     let reads: Vec<String> = headers.iter().skip(1).map(String::from).collect();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(dup) = reads.iter().find(|r| !seen.insert(r.as_str())) {
+        bail!("Matrix CSV lists read '{dup}' more than once");
+    }
 
     let mut variants: Vec<String> = Vec::new();
     let mut data: Vec<Vec<Option<u8>>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
 
     for result in rdr.records() {
         let rec = result?;
-        variants.push(rec[0].to_string());
-        data.push(
-            rec.iter()
-                .skip(1)
-                .map(|v| {
-                    if v.is_empty() {
-                        None
-                    } else {
-                        v.parse::<u32>().ok().map(|n| u8::from(n >= 1))
-                    }
-                })
-                .collect(),
-        );
+        let name = rec[0].to_string();
+        if !seen.insert(name.clone()) {
+            bail!("Matrix CSV lists variant '{name}' more than once");
+        }
+        // A cell is empty (uncovered) or a non-negative integer count; anything else is a malformed matrix.
+        let row = rec
+            .iter()
+            .skip(1)
+            .zip(&reads)
+            .map(|(v, read)| match v {
+                "" => Ok(None),
+                v => v.parse::<u32>().map(|n| Some(u8::from(n >= 1))).map_err(|_| {
+                    anyhow::anyhow!("Matrix CSV cell '{v}' (variant {name}, read {read}) is neither empty nor a non-negative integer")
+                }),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        variants.push(name);
+        data.push(row);
     }
 
     Ok(RawMatrix { variants, reads, data })
@@ -992,15 +1011,16 @@ pub fn start(
 
     let mut cleaned = out.cleaned;
     let mut included: BTreeSet<_> = cleaned.variants.iter().cloned().collect();
-    if binary.variants.is_empty() {
-        // Retain eligible input rows as zero placeholders when no mutation can be inferred.
-        for name in &raw.variants {
-            if hf.admits_export(name) && (include_non_snvs || is_snv(name))
-                && !homoplasmic.contains(name) && included.insert(name.clone())
-            {
-                cleaned.variants.push(name.clone());
-                cleaned.data.push(vec![0; cleaned.reads.len()]);
-            }
+    // Eligible rows the model did not use stay in the export as all-reference placeholders,
+    // whether or not any other variant was informative. A row above the HF ceiling is mostly
+    // alt, so it is left out rather than written as reference.
+    for (name, row) in analysis_raw.variants.iter().zip(&analysis_raw.data) {
+        if hf.admits_export(name) && (include_non_snvs || is_snv(name))
+            && !homoplasmic.contains(name) && !hf.above_ceiling(name, row_hf(row).2, tracts)
+            && included.insert(name.clone())
+        {
+            cleaned.variants.push(name.clone());
+            cleaned.data.push(vec![0; cleaned.reads.len()]);
         }
     }
     for name in &homoplasmic {
@@ -1010,21 +1030,74 @@ pub fn start(
         }
     }
 
+    let mut tract_derived = BTreeSet::new();
     if include_non_snvs {
         crate::scite::write_cleaned_matrix(
             &cleaned,
             &format!("{output_prefix}.cleaned_matrix_including_non_snvs.csv"),
         )?;
+        // Tract collapse folded in-tract SNVs into tract alleles; give them back to the SNV matrix.
+        let derived = tract_snv_rows(&raw, analysis_raw, &cleaned, tracts, |name| {
+            hf.admits_export(name) && !homoplasmic.contains(name)
+        });
         (cleaned.variants, cleaned.data) = cleaned.variants.into_iter().zip(cleaned.data)
             .filter(|(name, _)| is_snv(name) && hf.admits_export(name))
             .unzip();
+        for (name, row) in derived {
+            tract_derived.insert(name.clone());
+            cleaned.variants.push(name);
+            cleaned.data.push(row);
+        }
     }
     crate::scite::write_cleaned_matrix(&cleaned, &format!("{output_prefix}.cleaned_matrix_all_variants.csv"))?;
     crate::lineage_report::write_imputation_summary(
-        &raw, &binary, &cleaned, &homoplasmic, &out.rates, out.log_likelihood,
+        &raw, &binary, &cleaned, &homoplasmic, &tract_derived, &out.rates, out.log_likelihood,
         &format!("{output_prefix}.imputation_summary.json"),
     )?;
     write_haplotype_map(&out.cleaned_haplotypes, &format!("{output_prefix}.cleaned_haplotype_map.tsv"))
+}
+
+/// Cleaned rows for the SNVs that tract collapse folded into tract alleles (`raw` rows missing from
+/// `collapsed`). A read carries the SNV when its cleaned tract allele is one whose observed carriers
+/// mostly had that SNV called.
+fn tract_snv_rows(
+    raw: &RawMatrix,
+    collapsed: &RawMatrix,
+    cleaned: &crate::scite::CleanedMatrix,
+    tracts: &[crate::tracts::Tract],
+    eligible: impl Fn(&str) -> bool,
+) -> Vec<(String, Vec<u8>)> {
+    if tracts.is_empty() {
+        return Vec::new();
+    }
+    let kept: std::collections::HashSet<&str> = collapsed.variants.iter().map(String::as_str).collect();
+    let collapsed_row: HashMap<&str, &Vec<Option<u8>>> =
+        collapsed.variants.iter().map(String::as_str).zip(&collapsed.data).collect();
+    let mut rows = Vec::new();
+    for (name, snv_calls) in raw.variants.iter().zip(&raw.data) {
+        if kept.contains(name.as_str()) || !is_snv(name) || !eligible(name) {
+            continue;
+        }
+        let Some((pos, _, _)) = parse_variant_name(name) else { continue };
+        let Some(tract) = tracts.iter().find(|t| (t.start..=t.end).contains(&pos)) else { continue };
+        let prefix = crate::tracts::tract_allele_name(tract, "");
+        let mut row = vec![0u8; cleaned.reads.len()];
+        for (allele, allele_cleaned) in cleaned.variants.iter().zip(&cleaned.data) {
+            let Some(observed) = collapsed_row.get(allele.as_str()).filter(|_| allele.starts_with(&prefix)) else {
+                continue;
+            };
+            let carriers = observed.iter().filter(|c| **c == Some(1)).count();
+            let with_snv = observed.iter().zip(snv_calls)
+                .filter(|(a, s)| **a == Some(1) && **s == Some(1)).count();
+            if 2 * with_snv > carriers {
+                for (out, &call) in row.iter_mut().zip(allele_cleaned) {
+                    *out |= call;
+                }
+            }
+        }
+        rows.push((name.clone(), row));
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -1394,6 +1467,58 @@ mod tests {
         assert_eq!(report["zero_fallback_changes"]["observed_alt_to_ref"], 1);
         assert_eq!(report["homoplasmic_changes"]["missing_to_alt"], 1);
         assert!(report["model"]["log_likelihood_per_observed_call"].is_null());
+    }
+
+    #[test]
+    fn uninformative_rows_are_zero_placeholders_even_beside_an_informative_variant() {
+        // m.200 is a singleton: it does not enter the tree but stays in the export.
+        let csv = "variant,r1,r2,r3,r4,r5,r6\nm.100A>G,1,1,1,0,0,0\nm.200C>T,1,0,0,0,0,0\n";
+        let prefix = run_small_lineage("himito_placeholder_beside_informative", csv, false, &[], false);
+        assert_eq!(std::fs::read_to_string(format!("{prefix}.cleaned_matrix_all_variants.csv")).unwrap(),
+            "variant,r1,r2,r3,r4,r5,r6\nm.100A>G,1,1,1,0,0,0\nm.200C>T,0,0,0,0,0,0\n");
+        let report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{prefix}.imputation_summary.json")).unwrap()).unwrap();
+        assert_eq!(report["variants"][1]["source"], "zero_fallback");
+    }
+
+    #[test]
+    fn rows_above_the_hf_ceiling_are_left_out_of_the_export() {
+        let dir = std::env::temp_dir().join("himito_above_ceiling");
+        std::fs::create_dir_all(&dir).unwrap();
+        let matrix = dir.join("in.csv");
+        // m.300 is at 5/6 = 0.83: above --max-hf 0.8, below the 0.95 homoplasmy line.
+        let rows = "m.200C>T,1,0,0,0,0,0\nm.300G>A,1,1,1,1,1,0\n";
+        let prefix = dir.join("out");
+        let prefix = prefix.to_str().unwrap();
+        for (informative, kept) in [("m.100A>G,1,1,1,0,0,0\n", "m.100A>G,1,1,1,0,0,0\n"), ("", "")] {
+            std::fs::write(&matrix, format!("variant,r1,r2,r3,r4,r5,r6\n{informative}{rows}")).unwrap();
+            start(matrix.to_str().unwrap(), None, 0.01, 0.8, 0.01, 0.1, (0.01, 0.1), &[], false, 20, 1, false, prefix).unwrap();
+            assert_eq!(std::fs::read_to_string(format!("{prefix}.cleaned_matrix_all_variants.csv")).unwrap(),
+                format!("variant,r1,r2,r3,r4,r5,r6\n{kept}m.200C>T,0,0,0,0,0,0\n"));
+        }
+    }
+
+    #[test]
+    fn collapse_hp_keeps_in_tract_snvs_in_the_snv_matrix() {
+        let csv = "variant,r1,r2,r3,r4,r5,r6\nm.100A>G,1,1,1,0,0,0\nm.16189T>C,1,1,1,1,0,0\n";
+        let prefix = run_small_lineage("himito_collapse_keeps_snv", csv, false, KNOWN_TRACTS, true);
+        assert_eq!(std::fs::read_to_string(format!("{prefix}.cleaned_matrix_all_variants.csv")).unwrap(),
+            "variant,r1,r2,r3,r4,r5,r6\nm.100A>G,1,1,1,0,0,0\nm.16189T>C,1,1,1,1,0,0\n");
+        let all = std::fs::read_to_string(format!("{prefix}.cleaned_matrix_including_non_snvs.csv")).unwrap();
+        assert!(all.contains(&hvs1(C10)) && !all.contains("m.16189T>C"), "{all}");
+        let report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{prefix}.imputation_summary.json")).unwrap()).unwrap();
+        assert_eq!(report["variants"][1]["source"], "tract_allele");
+    }
+
+    #[test]
+    fn read_raw_matrix_rejects_malformed_cells_and_duplicate_names() {
+        let read = |csv: &str| read_raw_matrix(Cursor::new(csv.to_string())).map_err(|e| e.to_string());
+        assert!(read("variant,r1,r2\nm.100A>G,1,\nm.200C>T,0,2\n").is_ok());
+        assert!(read("variant,r1,r2\nm.100A>G,1.0,0\n").unwrap_err().contains("'1.0'"));
+        assert!(read("variant,r1,r2\nm.100A>G,NA,0\n").unwrap_err().contains("'NA'"));
+        assert!(read("variant,r1,r1\nm.100A>G,1,0\n").unwrap_err().contains("read 'r1'"));
+        assert!(read("variant,r1,r2\nm.100A>G,1,0\nm.100A>G,0,1\n").unwrap_err().contains("variant 'm.100A>G'"));
     }
 
     #[test]

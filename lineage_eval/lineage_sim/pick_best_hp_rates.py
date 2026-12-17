@@ -170,7 +170,8 @@ def _raw_log_sum(hp_fp: float, hp_fn: float, fp: float, fn: float) -> float:
 
 def _band(a: dict, b: dict) -> float:
     """2·SE_pooled. Matches bench_standard.sh: sqrt(sd_a^2/n_a + sd_b^2/n_b) * 2."""
-    if a["n"] <= 0 or b["n"] <= 0:
+    # One observation gives no scatter estimate, so no difference can be called real.
+    if a["n"] < 2 or b["n"] < 2:
         return float("inf")
     se = math.sqrt((a["sd"] ** 2) / a["n"] + (b["sd"] ** 2) / b["n"])
     return 2.0 * se

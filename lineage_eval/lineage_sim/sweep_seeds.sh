@@ -121,7 +121,8 @@ column -t "$AGG"
 
 echo "=== summary (mean / min / max over successful seeds) ==="
 awk -F'\t' 'NR==1{for(j=1;j<=NF;j++) h[j]=$j; next}
-  { n++; for(j=1;j<=NF;j++) if ($j ~ /^[0-9.]+$/) { s[j]+=$j; if(!(j in mn)||$j<mn[j]) mn[j]=$j; if(!(j in mx)||$j>mx[j]) mx[j]=$j } }
+  { n++; for(j=1;j<=NF;j++) if ($j ~ /^[0-9.]+$/) { s[j]+=$j; c[j]++; if(!(j in mn)||$j<mn[j]) mn[j]=$j; if(!(j in mx)||$j>mx[j]) mx[j]=$j } }
   END{ printf "n_seeds=%d\n", n
        for(j=1;j<=NF;j++) if (h[j] ~ /_(f1|precision|recall)$/)
-         printf "  %-16s mean=%.4f  min=%.4f  max=%.4f\n", h[j], s[j]/n, mn[j], mx[j] }' "$AGG"
+         if (c[j]) printf "  %-16s mean=%.4f  min=%.4f  max=%.4f  n=%d\n", h[j], s[j]/c[j], mn[j], mx[j], c[j]
+         else printf "  %-16s NA\n", h[j] }' "$AGG"

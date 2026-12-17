@@ -677,13 +677,18 @@ def load_hp_lineage_names(path: str, background: list[str]) -> set[str] | None:
     return names
 
 
-def _hp_detection(hp_names: set[str] | None, detected: set[str]) -> dict:
-    """Precision and recall restricted to the HP-lineage names."""
+def _hp_detection(hp_names: set[str] | None, detected: set[str],
+                  candidates: set[str] | None = None) -> dict:
+    """Precision and recall of the HP-lineage names.
+
+    ``candidates`` are the calls that claim a length change (non-SNV calls that are
+    neither background nor unstable truth); those outside ``hp_names`` are false positives.
+    """
     if hp_names is None:
         return {field: "NA" for field in ("hp_var_precision", "hp_var_recall", "hp_var_f1")}
     called = detected & hp_names
-    # The file is the truth list, so every call of one of its names is a true positive.
-    precision = 1.0 if called else 0.0
+    claimed = called | (candidates or set())
+    precision = len(called) / len(claimed) if claimed else 0.0
     recall = len(called) / len(hp_names) if hp_names else 0.0
     return {
         "hp_var_precision": precision,
@@ -693,10 +698,11 @@ def _hp_detection(hp_names: set[str] | None, detected: set[str]) -> dict:
 
 
 def hp_intrusion(truth_parent: dict[str, str], recon_parent: dict[str, str],
-                 unstable: set[str]) -> float:
+                 unstable: set[str]) -> float | str:
     """Fraction of truth SNVs in the recon tree whose ancestors include an unstable allele.
 
-    Plan 2026-09-27 T6. 0.0 when no such SNV is in the reconstruction.
+    Plan 2026-09-27 T6. ``NA`` when no truth SNV is in the reconstruction: a collapsed
+    tree has nothing to intrude on and must not score as perfect.
     """
     recon_nodes = {v for v in recon_parent if v != "ROOT"}
     snvs = [
@@ -704,7 +710,7 @@ def hp_intrusion(truth_parent: dict[str, str], recon_parent: dict[str, str],
         if v != "ROOT" and _is_snv(v) and v in recon_nodes
     ]
     if not snvs:
-        return 0.0
+        return "NA"
     ancestors = ancestor_sets(recon_parent)
     return sum(1 for v in snvs if ancestors.get(v, set()) & unstable) / len(snvs)
 
@@ -850,13 +856,25 @@ def main() -> None:
     # collapsed reconstruction matches an uncollapsed truth.
     truth_pm = _canonical_parent_map(parse_mutation_tree(args.truth_tree), background_tokens)
     recon_pm = _canonical_parent_map(parse_mutation_tree(args.recon_tree), background_tokens)
-    truth_vars = {
-        _canonical_variant(l.strip(), background_tokens)
-        for l in open(args.truth_variants) if l.strip()
-    }
+    # SNV vs non-SNV is decided on the name as written: canonicalising an in-tract SNV
+    # turns it into a tract allele, which would otherwise drop it from var_*.
+    truth_vars, snv_names = set(), set()
+    for line in open(args.truth_variants):
+        raw_name = line.strip()
+        if raw_name:
+            canon = _canonical_variant(raw_name, background_tokens)
+            truth_vars.add(canon)
+            if _is_snv(raw_name):
+                snv_names.add(canon)
     detected_hf: dict[str, float | None] = {}
+    detected_non_snv: set[str] = set()
     for name, hf in detected_variants_with_hf_from_vcf(args.vcf, pass_only=True).items():
-        detected_hf.setdefault(_canonical_variant(name, background_tokens), hf)
+        canon = _canonical_variant(name, background_tokens)
+        detected_hf.setdefault(canon, hf)
+        if _is_snv(name):
+            snv_names.add(canon)
+        else:
+            detected_non_snv.add(canon)
     detected = set(detected_hf)
     vcf_names = set(detected)
     # Plan 2026-09-27 T5. Count hits before dropping them from the precision
@@ -880,6 +898,7 @@ def main() -> None:
     detected -= (unstable - truth_vars)
     hp_det = _hp_detection(
         load_hp_lineage_names(args.truth_hp_lineage, background_tokens), vcf_names,
+        detected_non_snv & detected,
     )
 
     if bool(args.recon_matrix) != bool(args.truth_clones):
@@ -892,8 +911,8 @@ def main() -> None:
             args.recon_matrix, keep=keep, background=background_tokens,
         )
 
-    truth_snvs = {name for name in truth_vars if _is_snv(name)}
-    detected_snvs = {name for name in detected if _is_snv(name)}
+    truth_snvs = truth_vars & snv_names
+    detected_snvs = detected & snv_names
     m = score(truth_pm, recon_pm, truth_snvs, detected_snvs,
               truth_haps=truth_haps, recon_haps=recon_haps,
               background=background_tokens)

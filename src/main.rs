@@ -496,11 +496,11 @@ enum Commands {
         output_prefix: String,
 
         /// minimum heteroplasmic frequency (inclusive) of a variant
-        #[clap(long, value_parser, default_value_t = 0.01)]
+        #[clap(long, value_parser = parse_fraction, default_value_t = 0.01)]
         min_hf: f64,
 
-        /// maximum heteroplasmic frequency (exclusive); excludes fixed variants
-        #[clap(long, value_parser, default_value_t = 0.95)]
+        /// maximum heteroplasmic frequency (exclusive, at most 0.95); excludes fixed variants
+        #[clap(long, value_parser = parse_fraction, default_value_t = 0.95)]
         max_hf: f64,
 
         /// include heteroplasmic indels and other non-SNV alleles in the tree
@@ -508,19 +508,19 @@ enum Commands {
         include_non_snvs: bool,
 
         /// SCITE false-positive rate (preset by data type)
-        #[clap(long, value_parser, hide_short_help = true)]
+        #[clap(long, value_parser = parse_error_rate, hide_short_help = true)]
         fp_rate: Option<f64>,
 
         /// SCITE false-negative rate (preset by data type)
-        #[clap(long, value_parser, hide_short_help = true)]
+        #[clap(long, value_parser = parse_error_rate, hide_short_help = true)]
         fn_rate: Option<f64>,
 
         /// SCITE false-positive rate in HP tracts (twice --fp-rate, capped at 0.5)
-        #[clap(long, value_parser, hide_short_help = true)]
+        #[clap(long, value_parser = parse_error_rate, hide_short_help = true)]
         hp_fp_rate: Option<f64>,
 
         /// SCITE false-negative rate in HP tracts (twice --fn-rate, capped at 0.5)
-        #[clap(long, value_parser, hide_short_help = true)]
+        #[clap(long, value_parser = parse_error_rate, hide_short_help = true)]
         hp_fn_rate: Option<f64>,
 
         /// merge equivalent HP-tract spellings (requires --include-non-snvs)
@@ -549,6 +549,18 @@ fn parse_positive(s: &str) -> Result<usize, String> {
         Ok(n) if n >= 1 => Ok(n),
         _ => Err(format!("must be a positive integer, got {s}")),
     }
+}
+
+/// A frequency in [0, 1].
+fn parse_fraction(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if (0.0..=1.0).contains(&v) { Ok(v) } else { Err(format!("must be in [0, 1], got {v}")) }
+}
+
+/// A SCITE error rate in [0, 0.5]; above 0.5 a call would count as evidence for the opposite state.
+fn parse_error_rate(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if (0.0..=0.5).contains(&v) { Ok(v) } else { Err(format!("must be in [0, 0.5], got {v}")) }
 }
 
 fn parse_protect_vaf(s: &str) -> Result<f64, String> {
@@ -859,6 +871,10 @@ fn main() {
             debug,
             output_prefix,
         } => {
+            if min_hf >= max_hf {
+                eprintln!("Error running lineage analysis: --min-hf ({min_hf}) must be below --max-hf ({max_hf})");
+                std::process::exit(2);
+            }
             let matrix_file = matrix_file.to_str().expect("matrix-file path is not valid UTF-8");
             let vcf_file = vcf_file
                 .as_deref()
@@ -936,6 +952,12 @@ mod tests {
     fn value_parsers_enforce_ranges() {
         for (v, ok) in [("0", false), ("1e-9", true), ("1", true), ("1.5", false), ("NaN", false)] {
             assert_eq!(parse_protect_vaf(v).is_ok(), ok, "{v}");
+        }
+        for (v, ok) in [("0", true), ("0.5", true), ("0.51", false), ("-0.1", false), ("NaN", false)] {
+            assert_eq!(parse_error_rate(v).is_ok(), ok, "{v}");
+        }
+        for (v, ok) in [("0", true), ("1", true), ("1.01", false), ("-0.1", false), ("NaN", false)] {
+            assert_eq!(parse_fraction(v).is_ok(), ok, "{v}");
         }
         for (v, ok) in [("0", false), ("1", true), ("-1", false), ("x", false)] {
             assert_eq!(parse_positive(v).is_ok(), ok, "{v}");

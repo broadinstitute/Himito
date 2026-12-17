@@ -158,6 +158,47 @@ def himito_name(edit: Edit) -> str:
     return f"m.{edit.pos}{edit.ref}>{edit.alt}"
 
 
+# rCRS when the root carries --background homoplasmies; None otherwise. Set by main().
+_NAMING_REFERENCE: str | None = None
+_REALIGN_FLANK = 40
+
+
+def truth_name(edit: Edit, seq: str) -> str:
+    """Name of ``edit`` (spelled on root ``seq``) as Himito reports it against rCRS.
+
+    Without a background this is the left-aligned edit itself. With one, an indel is
+    re-placed against rCRS: fewest mismatches, then the leftmost gap. Next to a background
+    SNV that can be a different position and REF than the spelling on the root
+    (deleting a C from the hvs1-polyC run reads as ``m.16179CA>C`` on rCRS).
+    """
+    edit = left_align(edit, seq)
+    ref_seq = _NAMING_REFERENCE
+    if ref_seq is None or ref_seq == seq or not edit.is_indel():
+        return himito_name(edit)
+    lo = max(0, edit.pos - 1 - _REALIGN_FLANK)
+    hi = min(len(seq), edit.pos - 1 + len(edit.ref) + _REALIGN_FLANK)
+    delta = len(edit.alt) - len(edit.ref)
+    r = ref_seq[lo:hi]
+    c = apply_edits(seq, [edit])[lo:hi + delta]
+
+    def mismatches(a: str, b: str) -> int:
+        return sum(x != y for x, y in zip(a, b))
+
+    best = None
+    if delta > 0:
+        for p in range(1, len(r) + 1):
+            cost = mismatches(c[:p], r[:p]) + mismatches(c[p + delta:], r[p:])
+            if best is None or cost < best[0]:
+                best = (cost, Edit(lo + p, r[p - 1], r[p - 1] + c[p:p + delta]))
+    else:
+        n = -delta
+        for p in range(1, len(r) - n + 1):
+            cost = mismatches(c[:p], r[:p]) + mismatches(c[p:], r[p + n:])
+            if best is None or cost < best[0]:
+                best = (cost, Edit(lo + p, r[p - 1:p + n], r[p - 1]))
+    return himito_name(best[1]) if best else himito_name(edit)
+
+
 def variant_id(pos: int, ref: str, alt: str) -> str:
     return himito_name(Edit(pos, ref, alt))
 
@@ -228,7 +269,10 @@ def left_align(edit: Edit, seq: str) -> Edit:
 
 
 def _is_avoided(pos: int) -> bool:
-    return any(lo <= pos <= hi for lo, hi in AVOID_RANGES)
+    # A tree SNV inside a catalogue tract would be scored as a tract allele, not an SNV.
+    return any(lo <= pos <= hi for lo, hi in AVOID_RANGES) or any(
+        t.anchor <= pos <= t.end for t in CATALOGUE
+    )
 
 
 def pick_snv(seq: str, pos: int, rng: random.Random) -> tuple[str, str]:
@@ -316,7 +360,7 @@ def _apply_hp_lineage_indels(seq: str, nodes: list[Node], k: int,
         edit = left_align(_raw_length_edit(seq, tract, delta), seq)
         node = nodes[nid]
         node.edit = edit
-        node.variant = himito_name(edit)
+        node.variant = truth_name(edit, seq)
         node.tract_id = tract.id
         node.hp_delta = delta
         chosen.append(tract)
@@ -634,6 +678,9 @@ def _expand_one(clone, spec, min_freq: float, depth_drop=None):
     variant_path = _clone_field(clone, "variant_path", "") or ""
     edits = list(_clone_field(clone, "edits", []) or [])
     lineage = _clone_field(clone, "lineage_tracts", ()) or ()
+    # A tract whose length this lineage already changed keeps that length: stacking an unstable
+    # delta on it would leave molecules that no longer carry the allele the truth names.
+    spec = {tid: ({0: 1.0} if tid in lineage else deltas) for tid, deltas in spec.items()}
     raw = []
     for index, state, prob in _hp_product(spec):
         raw.append((index, dict(state), parent_freq * prob))
@@ -786,7 +833,7 @@ def _parents_from_tree(tree: Tree, seq: str) -> list:
     )]
     for n in tree.nodes[1:]:
         path = path_to_root(tree, n.id)
-        vpath = ",".join(himito_name(left_align(e, seq)) for e in path)
+        vpath = ",".join(truth_name(e, seq) for e in path)
         tracts = []
         cur = n.id
         while cur != 0:
@@ -831,7 +878,7 @@ def _write_hp_tracts(path: str, subclones, spec, seq: str) -> None:
             ref_len = tract.copies * len(tract.unit)
             background_len = eff.copies * len(eff.unit)
             for delta in sorted(d for d in spec[tid] if d != 0):
-                name = himito_name(left_align(_raw_length_edit(seq, eff, delta), seq))
+                name = truth_name(_raw_length_edit(seq, eff, delta), seq)
                 for origin in ("unstable", "mixed"):
                     freq = mass.get((tid, delta, origin), 0.0)
                     if freq <= 0:
@@ -886,7 +933,7 @@ def write_truth(tree: Tree, seq: str, outdir: str, *, hp_spec=None,
                 genome = clone_genome(seq, path)
                 # Left-aligned Himito names. Canonicalisation of HP alleles is T6;
                 # until then this is the name `Himito call` writes for the same edit.
-                vpath = ",".join(himito_name(left_align(e, seq)) for e in path)
+                vpath = ",".join(truth_name(e, seq) for e in path)
                 fh.write(f"{n.id}\t{n.variant}\t{vpath}\t{_terminal_freq(tree, n.id):.6f}\n")
                 fa.write(f">clone_{n.id}\n")
                 _write_fasta_seq(fa, genome)
@@ -1007,6 +1054,8 @@ def main() -> None:
     # An empty list leaves the sequence and the SNV RNG alone.
     background = parse_background(args.background)
     if background:
+        global _NAMING_REFERENCE
+        _NAMING_REFERENCE = seq
         root_seq = apply_background(seq, background)
         occupied = _background_positions(background)
     else:
@@ -1037,10 +1086,15 @@ def main() -> None:
     max_attempts = 100
     hp_k = args.hp_lineage_indels
     for attempt in range(max_attempts):
-        seed = args.seed + attempt
-        rng = random.Random(seed)
+        # A retry must not reuse another --seed's stream, or neighbouring seeds share one tree.
+        if attempt == 0:
+            rng = random.Random(args.seed)
+            hp_seed = args.seed + 1_000_003
+        else:
+            rng = random.Random(f"{args.seed}:retry{attempt}")
+            hp_seed = f"{args.seed}:retry{attempt}:hp"
         # Plan 2026-09-27 T3. Not constructed at all when K is 0.
-        hp_rng = random.Random(seed + 1_000_003) if hp_k else None
+        hp_rng = random.Random(hp_seed) if hp_k else None
         tree = build_tree(
             root_seq, args.n_mutations, rng, topology=args.topology,
             hp_lineage_indels=hp_k, hp_rng=hp_rng,

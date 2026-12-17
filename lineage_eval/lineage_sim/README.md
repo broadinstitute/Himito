@@ -38,7 +38,7 @@ covered by full-length reads.
 `[--min-hf, --max-hf)`. Fixed SNVs are recorded in the standard imputed matrix
 as all-ALT rows. The HP benchmark and sweep use `--include-non-snvs` and score
 the tree with `<prefix>.cleaned_matrix_including_non_snvs.csv`.
-`var_*` counts every PASS call in the VCF, including indels.
+`var_*` counts PASS SNVs only; lineage length changes are scored in `hp_var_*`.
 
 ## Platform requirements
 
@@ -312,7 +312,7 @@ reproduces the SNV-only truth the standard benchmark scores.
 | mode | flag | what it produces | scored as |
 |------|------|------------------|-----------|
 | Background homoplasmies | `--background` | Fixed SNVs in every clone, including the reference. `none` (default) applies nothing. `hvs1-polyC` is `T16189C,A16183C`. Any other value is a comma-separated `<REF><pos><ALT>` list. | `truth/background.txt`. Dropped from the `var_*` denominators. They move tract anchors. |
-| Lineage-borne length change | `--hp-lineage-indels K` | K of the N tree edges are inherited length changes. Unset omits the flag (K = 0). | Ordinary tree nodes, under their canonical names, in `var_*` / `ad_*` / `hap_*` and in `hp_var_*`. |
+| Lineage-borne length change | `--hp-lineage-indels K` | K of the N tree edges are inherited length changes. Unset omits the flag (K = 0). | Ordinary tree nodes, under their canonical names, in `ad_*` / `hap_*` and in `hp_var_*` (not in `var_*`, which is SNV-only). |
 | Lineage-independent length heteroplasmy | `--hp-unstable` | Each clone is split into sub-clones by tract-length state. `common`, or `TRACT:delta=prob,...;TRACT:...`. | `truth/hp_tracts.tsv`. Not a tree edge. `hp_intrusion` and `hp_len_l1`. Dropped from `var_*`. |
 
 `common` is D310 `{0: 0.55, +1: 0.35, +2: 0.10}`, HVS1 `{0: 0.6, +1: 0.3, +2: 0.1}`, C573 `{0: 0.7, +1: 0.2, +2: 0.1}`. Deltas are relative to the catalogue run length.
@@ -344,7 +344,7 @@ Appended after `n_background_calls`. Read them by header name. `bench_hp.sh` ave
 | column | meaning |
 |--------|---------|
 | `hp_var_precision` / `hp_var_recall` / `hp_var_f1` | Detection on the `variant` column of `truth/hp_lineage.tsv` only. `NA` when that file is absent. |
-| `hp_intrusion` | Among truth SNVs that also appear in the reconstructed tree, the fraction whose reconstructed ancestors include an unstable length allele. |
+| `hp_intrusion` | Among truth SNVs that also appear in the reconstructed tree, the fraction whose reconstructed ancestors include an unstable length allele. `NA` when no truth SNV is in the reconstructed tree. |
 | `hp_backbone_nodes` | Count of unstable names that are the parent of at least one reconstructed node. |
 | `hp_len_l1` | Mean over tracts of Σ \|truth frequency − reconstructed frequency\| across length alleles. `NA` when there is no non-zero δ row or no matrix. |
 | `root_fraction` | ROOT `n_reads_attached` divided by the sum of that column. `NA` when the column is absent. |

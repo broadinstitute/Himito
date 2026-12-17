@@ -74,6 +74,7 @@ pub fn write_imputation_summary(
     search: &BinaryMatrix,
     cleaned: &CleanedMatrix,
     homoplasmic: &BTreeSet<String>,
+    tract_derived: &BTreeSet<String>,
     rates: &ErrorRates,
     log_likelihood: f64,
     path: &str,
@@ -88,6 +89,7 @@ pub fn write_imputation_summary(
     let mut modeled = Changes::default();
     let mut fixed = Changes::default();
     let mut fallback = Changes::default();
+    let mut derived = Changes::default();
     let mut variants = Vec::with_capacity(cleaned.variants.len());
 
     for (name, row) in cleaned.variants.iter().zip(&cleaned.data) {
@@ -99,6 +101,8 @@ pub fn write_imputation_summary(
             ("scite", &mut modeled)
         } else if homoplasmic.contains(name) {
             ("homoplasmic", &mut fixed)
+        } else if tract_derived.contains(name) {
+            ("tract_allele", &mut derived)
         } else {
             ("zero_fallback", &mut fallback)
         };
@@ -135,6 +139,7 @@ pub fn write_imputation_summary(
         "scite_changes": modeled.json(),
         "homoplasmic_changes": fixed.json(),
         "zero_fallback_changes": fallback.json(),
+        "tract_allele_changes": derived.json(),
         "variants": variants,
     });
     let mut writer = BufWriter::new(File::create(path).with_context(|| format!("Cannot create {path}"))?);

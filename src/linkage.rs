@@ -620,6 +620,55 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `ont-denoised` call with linkage rescue on 400 reads, 20 of which carry two linked SNVs,
+    /// over an empty graph and a reference named `reference_name`. Returns the VCF records.
+    fn denoised_rescue_calls(tag: &str, reference_name: &str, base_quality: u8) -> Vec<String> {
+        let dir = tmp_dir(tag);
+        let reference = fixture_ref();
+        let fasta = dir.join("reference.fa");
+        let graph = dir.join("empty.gfa");
+        std::fs::write(&fasta, format!(">{reference_name}\n{}\n", std::str::from_utf8(&reference).unwrap())).unwrap();
+        std::fs::write(&graph, "H\tVN:Z:1.0\n").unwrap();
+        let records: Vec<_> = (0..400).map(|i| {
+            let mut seq = reference.clone();
+            if i < 20 {
+                for pos in [200, 700] {
+                    seq[pos] = alt_of(seq[pos]);
+                }
+            }
+            let name = format!("r{i}");
+            let mut record = rec(&name, 1, 0, &seq, if i % 2 == 0 { 0 } else { 16 }, 2);
+            let cigar = CigarString(vec![Cigar::Match(seq.len() as u32)]);
+            record.set(name.as_bytes(), Some(&cigar), &seq, &vec![base_quality; seq.len()]);
+            record
+        }).collect();
+        let bam = write_bam(tag, &records);
+        let vcf = dir.join("out.vcf");
+        crate::call::start(
+            &graph, &fasta, 21, 2, &vcf, "TEST", 0.002, "ont-denoised", 0.01, 0.2,
+            Some(bam.as_path()), 0.05, None, 0.1, 0.7, 1000, true, true, None, false, false,
+        );
+        let text = std::fs::read_to_string(&vcf).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        text.lines().filter(|l| !l.starts_with('#')).map(String::from).collect()
+    }
+
+    #[test]
+    fn denoised_snv_recount_keeps_snvs_when_the_bam_has_no_base_qualities() {
+        // Control: the same reads at Q30 pass the default Q20 recount.
+        assert_eq!(denoised_rescue_calls("recount_q30", "chrM", 30).len(), 2);
+        // 255 is BAM's missing quality: there is nothing to recount, so the calls keep their own counts.
+        let calls = denoised_rescue_calls("recount_no_quality", "chrM", 255);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls.iter().all(|l| l.contains("\tPASS\t") && l.ends_with("\tGT:AD:HF\t1:20:0.05")), "{calls:?}");
+    }
+
+    #[test]
+    fn denoised_snv_recount_is_skipped_when_the_reference_is_not_a_bam_contig() {
+        // Genotyping and linkage rescue already skip an unknown contig; the recount must not exit.
+        assert!(denoised_rescue_calls("recount_contig", "NC_012920.1", 30).is_empty());
+    }
+
     #[test]
     fn gaps_cannot_supply_joint_callable_coverage() {
         let reference = fixture_ref();

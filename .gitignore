@@ -13,6 +13,7 @@ scripts/*
 !scripts/ont_recall/**
 !scripts/pb_precision/
 !scripts/pb_precision/**
+!scripts/mito_tree_markers.py
 plantgenome
 resource
 rtg_ref

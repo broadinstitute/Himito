@@ -2049,11 +2049,19 @@ fn snv_cutoff(platform: &str, explicit: Option<u8>) -> u8 {
 pub(crate) struct SnvCounts(Vec<[usize; 4]>);
 
 impl SnvCounts {
-    fn from_bam(path: &Path, contig: &str, len: usize, cutoff: u8) -> anyhow::Result<Self> {
+    /// `None` when there is nothing to recount from: `contig` is not in the BAM, or no aligned
+    /// base on it has a known quality. The caller then keeps its graph counts.
+    fn from_bam(path: &Path, contig: &str, len: usize, cutoff: u8) -> anyhow::Result<Option<Self>> {
         let mut bam = BamReader::from_path(path)?;
-        let tid = bam.header().tid(contig.as_bytes())
-            .ok_or_else(|| anyhow::anyhow!("missing contig {contig} in {}", path.display()))?;
+        let Some(tid) = bam.header().tid(contig.as_bytes()) else {
+            eprintln!(
+                "Warning: SNV quality recount: contig {contig} not in {}; using graph frequencies.",
+                path.display()
+            );
+            return Ok(None);
+        };
         let mut counts = vec![[0; 4]; len];
+        let mut known_quality = false;
         for record in bam.records() {
             let rec = record?;
             // Match mpileup -A -B -x: ignore unmapped, secondary, QC-failed and duplicate reads.
@@ -2064,7 +2072,11 @@ impl SnvCounts {
             let qual = rec.qual();
             for [q, r] in rec.aligned_pairs() {
                 let i = q as usize;
-                if qual[i] == 255 || qual[i] < cutoff {
+                if qual[i] == 255 {
+                    continue;
+                }
+                known_quality = true;
+                if qual[i] < cutoff {
                     continue;
                 }
                 if let Some(row) = counts.get_mut(r as usize) {
@@ -2074,7 +2086,15 @@ impl SnvCounts {
                 }
             }
         }
-        Ok(Self(counts))
+        if !known_quality {
+            // Without this, every SNV would recount to zero and be dropped.
+            eprintln!(
+                "Warning: SNV quality recount: no base qualities on {contig} in {}; using graph frequencies.",
+                path.display()
+            );
+            return Ok(None);
+        }
+        Ok(Some(Self(counts)))
     }
 
     fn counts(&self, v: &Variant) -> Option<(usize, usize)> {
@@ -2198,8 +2218,8 @@ pub fn start(
     let snv_counts = if cutoff == 0 {
         None
     } else if let Some(path) = bam {
-        Some(SnvCounts::from_bam(path, &ref_header, ref_seq.len(), cutoff)
-            .unwrap_or_else(|e| { eprintln!("SNV recount failed: {e}"); std::process::exit(1) }))
+        SnvCounts::from_bam(path, &ref_header, ref_seq.len(), cutoff)
+            .unwrap_or_else(|e| { eprintln!("SNV recount failed: {e}"); std::process::exit(1) })
     } else {
         eprintln!("Warning: no BAM for SNV quality recount; using graph frequencies.");
         None
@@ -3086,8 +3106,8 @@ mod tests {
             sam.push_str(&format!("r{i}\t{flag}\tchrM\t{pos}\t60\t{cigar}\t*\t0\t0\t{seq}\t{quality}\n"));
         }
         std::fs::write(&path, sam).unwrap();
-        let q20 = SnvCounts::from_bam(&path, "chrM", 60, 20).unwrap();
-        let q30 = SnvCounts::from_bam(&path, "chrM", 60, 30).unwrap();
+        let q20 = SnvCounts::from_bam(&path, "chrM", 60, 20).unwrap().unwrap();
+        let q30 = SnvCounts::from_bam(&path, "chrM", 60, 30).unwrap().unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(q20.counts(&geno_snp()), Some((1, 2)));
         assert_eq!(q30.counts(&geno_snp()), Some((0, 1)));

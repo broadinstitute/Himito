@@ -19,7 +19,7 @@ workflow Himito_lineage_eval {
         File reference_fa
         String prefix
         String sample_id
-        String himito_docker = "hangsuunc/himito-lineage-sim:dev"
+        String himito_docker = "us.gcr.io/broad-dsp-lrma/hangsuunc/himito-lineage-sim:3baae30"
         String? billing_project
         Int kmer_size = 21
         Float min_hf = 0.01

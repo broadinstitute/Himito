@@ -38,7 +38,7 @@ workflow HimitoLineageHpSweep {
         Int mcmc_iterations = 2000
         Int mcmc_chains = 2
 
-        String docker = "us.gcr.io/broad-dsp-lrma/hangsuunc/himito-lineage-sim:dev"
+        String docker = "us.gcr.io/broad-dsp-lrma/hangsuunc/himito-lineage-sim:3baae30"
     }
 
     String fp_arg = if defined(fp) then "--fp " + select_first([fp]) else ""

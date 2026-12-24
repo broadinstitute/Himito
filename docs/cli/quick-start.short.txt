@@ -23,5 +23,9 @@ Options:
           Minimum BAM base quality for SNV frequencies (ont-denoised: 20, others: 0; 0 uses graph counts)
       --linkage-rescue
           enable read-linkage rescue of low-frequency SNVs (PacBio and ONT, default off)
+      --flag-second-haplotype
+          detect reads of a second mtDNA haplotype (contamination or mixture) and label their variants FILTER Second_haplotype; they are left out of the read x variant matrix
+      --report-second-haplotype
+          with --flag-second-haplotype: keep those reads and variants in the read x variant matrix
   -h, --help
           Print help (see more with '--help')

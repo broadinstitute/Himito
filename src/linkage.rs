@@ -608,7 +608,7 @@ mod tests {
             let vcf = dir.join(format!("{label}.vcf"));
             crate::call::start(
                 &graph, &fasta, 21, 2, &vcf, "TEST", 0.002, platform, 0.01, 0.2,
-                input, 0.05, None, 0.1, 0.7, 1000, true, enabled, None,
+                input, 0.05, None, 0.1, 0.7, 1000, true, enabled, None, false, false,
             );
             let text = std::fs::read_to_string(&vcf).unwrap();
             let calls: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
@@ -781,7 +781,7 @@ mod tests {
 
         let path = tmp_dir("vcf").join("out.vcf");
         let coverage: HashMap<usize, usize> = [(199, 100), (699, 100), (799, 100)].into_iter().collect();
-        write_vcf(&merged, &coverage, &path, "s1", "chrM", REF_LEN, 0.015, true, Some(&new_calls), None, &std::collections::HashSet::new()).unwrap();
+        write_vcf(&merged, &coverage, &path, "s1", "chrM", REF_LEN, 0.015, true, Some(&new_calls), None, &std::collections::HashSet::new(), None).unwrap();
         let vcf = std::fs::read_to_string(&path).unwrap();
         assert!(vcf.contains("##INFO=<ID=LINK,"), "{vcf}");
         let body: Vec<&str> = vcf.lines().filter(|l| !l.starts_with('#')).collect();
@@ -794,7 +794,7 @@ mod tests {
         assert!(!body[3].contains(";LINK"));
 
         // Without a linkage run the header has no LINK line.
-        write_vcf(&merged, &coverage, &path, "s1", "chrM", REF_LEN, 0.015, true, None, None, &std::collections::HashSet::new()).unwrap();
+        write_vcf(&merged, &coverage, &path, "s1", "chrM", REF_LEN, 0.015, true, None, None, &std::collections::HashSet::new(), None).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("ID=LINK"));
     }
 }

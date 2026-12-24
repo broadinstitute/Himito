@@ -1,16 +1,27 @@
 Infer mitochondrial lineage from read haplotypes using heteroplasmic SNVs by default
 
-Usage: Himito lineage [OPTIONS] --matrix-file <MATRIX_FILE> --output-prefix <OUTPUT_PREFIX>
+Usage: Himito lineage [OPTIONS] --matrix-file <MATRIX_FILE>... --output-prefix <OUTPUT_PREFIX>
 
 Options:
-  -m, --matrix-file <MATRIX_FILE>
-          Himito matrix CSV (<prefix>.matrix.csv)
+  -m, --matrix-file <MATRIX_FILE>...
+          Himito matrix CSV (<prefix>.matrix.csv); several, one per sample, for a joint tree
 
       --threads <THREADS>
           worker threads for parallel stages
 
-  -v, --vcf-file <VCF_FILE>
-          Himito VCF; restricts the analysis to its heteroplasmic sites
+  -v, --vcf-file <VCF_FILE>...
+          Himito VCF; restricts the analysis to its heteroplasmic sites (several matrices: one VCF each, PASS alleles only)
+
+  -s, --sample-names <SAMPLE_NAMES>...
+          sample names, one per matrix in the same order; reads become <sample>:<read>
+
+      --no-downsample
+          keep every read of every sample instead of downsampling to the smallest sample
+
+      --downsample-seed <DOWNSAMPLE_SEED>
+          seed of the per-sample read downsampling
+          
+          [default: 42]
 
   -d, --data-type <DATA_TYPE>
           sequencing data type; sets the SCITE error-rate preset

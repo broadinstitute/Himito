@@ -974,18 +974,209 @@ pub fn start(
     };
 
     info!("[1/4] Loading and filtering matrix: {}", matrix_file);
+    let raw = read_sample_matrix(matrix_file, reference_name.as_deref())?;
+    run(raw, hf, fp_rate, fn_rate, hp_rates, tracts, include_non_snvs, mcmc_iterations, mcmc_chains, debug, output_prefix)
+}
+
+/// Read one sample's matrix CSV and drop the synthetic reference molecule, if present.
+fn read_sample_matrix(matrix_file: &str, reference_name: Option<&str>) -> Result<RawMatrix> {
     let mut raw = read_raw_matrix(
         File::open(matrix_file)
             .with_context(|| format!("Cannot read matrix CSV: {matrix_file}"))?,
     )?;
     // Older caller outputs can contain the reference path as a synthetic molecule.
-    let reference_name = reference_name.as_deref().unwrap_or("chrM");
+    let reference_name = reference_name.unwrap_or("chrM");
     if let Some(column) = raw.reads.iter().position(|read| read == reference_name || read == "chrM") {
         raw.reads.remove(column);
         for row in &mut raw.data {
             row.remove(column);
         }
     }
+    Ok(raw)
+}
+
+/// One sample of a multi-sample run: its matrix and, with a VCF, the PASS alleles it contributes.
+pub struct SampleMatrix {
+    pub name: String,
+    pub raw: RawMatrix,
+    /// `None` without a VCF: every matrix row is contributed.
+    pub pass: Option<BTreeSet<String>>,
+}
+
+/// Keep `target` randomly chosen reads (in their original order); a no-op when the sample has no more than that.
+pub fn downsample_reads(raw: &mut RawMatrix, target: usize, seed: u64) {
+    use rand::SeedableRng;
+    let n = raw.reads.len();
+    if n <= target {
+        return;
+    }
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let mut keep = rand::seq::index::sample(&mut rng, n, target).into_vec();
+    keep.sort_unstable();
+    raw.reads = keep.iter().map(|&i| std::mem::take(&mut raw.reads[i])).collect();
+    for row in &mut raw.data {
+        *row = keep.iter().map(|&i| row[i]).collect();
+    }
+}
+
+/// Merge per-sample matrices over the union of the alleles each sample contributes, in genome order.
+/// Reads are renamed `<sample>:<read>`.
+///
+/// A sample that has a row for a union allele keeps its own calls (PASS there or not). Where it has
+/// no row, the allele was never called in that sample, so a read is set to reference when the
+/// sample's nearest rows on both sides (circularly) cover it, and left missing otherwise. Leaving
+/// every such cell missing would give two samples' private alleles no co-covering read, and
+/// mutually exclusive lineages could then nest.
+pub fn merge_samples(samples: &[SampleMatrix]) -> RawMatrix {
+    let position = |name: &str| parse_variant_name(name).map_or(u64::MAX, |(pos, _, _)| pos);
+
+    let mut union: BTreeSet<(u64, &str)> = BTreeSet::new();
+    for sample in samples {
+        for name in &sample.raw.variants {
+            if sample.pass.as_ref().is_none_or(|pass| pass.contains(name)) {
+                union.insert((position(name), name));
+            }
+        }
+    }
+
+    let n_reads: usize = samples.iter().map(|s| s.raw.reads.len()).sum();
+    let mut data: Vec<Vec<Option<u8>>> = (0..union.len()).map(|_| Vec::with_capacity(n_reads)).collect();
+    let mut reads = Vec::with_capacity(n_reads);
+    for sample in samples {
+        reads.extend(sample.raw.reads.iter().map(|read| format!("{}:{read}", sample.name)));
+        let row_of: HashMap<&str, usize> =
+            sample.raw.variants.iter().map(String::as_str).zip(0..).collect();
+        // The sample's own rows in genome order: where a read's coverage is known.
+        let mut by_pos: Vec<(u64, usize)> = sample.raw.variants.iter().enumerate()
+            .filter_map(|(i, name)| parse_variant_name(name).map(|(pos, _, _)| (pos, i)))
+            .collect();
+        by_pos.sort_unstable();
+        let (mut n_filled, mut n_missing) = (0usize, 0usize);
+        for (out, &(pos, name)) in data.iter_mut().zip(&union) {
+            if let Some(&row) = row_of.get(name) {
+                out.extend_from_slice(&sample.raw.data[row]);
+                continue;
+            }
+            if by_pos.is_empty() || pos == u64::MAX {
+                out.extend(std::iter::repeat_n(None, sample.raw.reads.len()));
+                n_missing += sample.raw.reads.len();
+                continue;
+            }
+            // Nearest rows at or before / at or after `pos`, wrapping around the circular genome.
+            let after = by_pos.partition_point(|&(p, _)| p < pos);
+            let before = by_pos.partition_point(|&(p, _)| p <= pos);
+            let left = &sample.raw.data[by_pos[before.checked_sub(1).unwrap_or(by_pos.len() - 1)].1];
+            let right = &sample.raw.data[by_pos[after % by_pos.len()].1];
+            for (l, r) in left.iter().zip(right) {
+                let spanned = l.is_some() && r.is_some();
+                n_filled += usize::from(spanned);
+                n_missing += usize::from(!spanned);
+                out.push(spanned.then_some(0));
+            }
+        }
+        info!(
+            "[lineage] {}: {} read(s), {} of {} union variant(s) in its matrix;              absent cells: {} set to reference, {} left missing",
+            sample.name, sample.raw.reads.len(),
+            union.iter().filter(|(_, name)| row_of.contains_key(name)).count(), union.len(),
+            n_filled, n_missing
+        );
+    }
+
+    RawMatrix { variants: union.into_iter().map(|(_, name)| name.to_string()).collect(), reads, data }
+}
+
+/// Write a [`RawMatrix`] in the Himito `.matrix.csv` layout (empty cell = uncovered).
+fn write_raw_matrix(raw: &RawMatrix, path: &str) -> Result<()> {
+    let mut w = BufWriter::new(File::create(path).with_context(|| format!("Cannot create {path}"))?);
+    writeln!(w, ",{}", raw.reads.join(","))?;
+    for (name, row) in raw.variants.iter().zip(&raw.data) {
+        let cells: Vec<String> = row.iter().map(|c| c.map_or(String::new(), |v| v.to_string())).collect();
+        writeln!(w, "{name},{}", cells.join(","))?;
+    }
+    Ok(())
+}
+
+/// Joint lineage of several samples (e.g. a trio): each matrix is restricted to its VCF's PASS
+/// alleles (when VCFs are given), downsampled to the smallest sample's read count unless
+/// `downsample_seed` is `None`, and merged; heteroplasmy is then judged on the merged matrix.
+pub fn start_multi(
+    matrix_files: &[&str],
+    vcf_files: &[&str],
+    sample_names: &[String],
+    downsample_seed: Option<u64>,
+    min_hf: f64,
+    max_hf: f64,
+    fp_rate: f64,
+    fn_rate: f64,
+    hp_rates: (f64, f64),
+    tracts: &[crate::tracts::Tract],
+    include_non_snvs: bool,
+    mcmc_iterations: usize,
+    mcmc_chains: usize,
+    debug: bool,
+    output_prefix: &str,
+) -> Result<()> {
+    if sample_names.len() != matrix_files.len() {
+        bail!("{} matrix file(s) but {} sample name(s); give one --sample-names entry per matrix",
+            matrix_files.len(), sample_names.len());
+    }
+    if !vcf_files.is_empty() && vcf_files.len() != matrix_files.len() {
+        bail!("{} matrix file(s) but {} VCF(s); give one VCF per matrix, in the same order, or none",
+            matrix_files.len(), vcf_files.len());
+    }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(dup) = sample_names.iter().find(|name| !seen.insert(name.as_str())) {
+        bail!("Sample name '{dup}' is given more than once");
+    }
+    info!("Starting multi-sample lineage analysis of {} samples...", matrix_files.len());
+
+    let mut samples = Vec::with_capacity(matrix_files.len());
+    for (i, (matrix_file, name)) in matrix_files.iter().zip(sample_names).enumerate() {
+        let (pass, reference_name) = match vcf_files.get(i) {
+            Some(path) => {
+                let (map, reference_name) = parse_vcf(path)?;
+                (Some(map.into_keys().collect::<BTreeSet<_>>()), reference_name)
+            }
+            None => (None, None),
+        };
+        let raw = read_sample_matrix(matrix_file, reference_name.as_deref())?;
+        info!("[1/4] {name}: {} read(s), {} variant(s) from {matrix_file}", raw.reads.len(), raw.variants.len());
+        samples.push(SampleMatrix { name: name.clone(), raw, pass });
+    }
+
+    if let Some(seed) = downsample_seed {
+        let target = samples.iter().map(|s| s.raw.reads.len()).min().unwrap_or(0);
+        if target == 0 {
+            bail!("A sample has no reads; cannot balance read counts");
+        }
+        for (i, sample) in samples.iter_mut().enumerate() {
+            let before = sample.raw.reads.len();
+            downsample_reads(&mut sample.raw, target, seed.wrapping_add(i as u64));
+            info!("[1/4] {}: downsampled {before} -> {} read(s)", sample.name, sample.raw.reads.len());
+        }
+    }
+
+    let raw = merge_samples(&samples);
+    write_raw_matrix(&raw, &format!("{output_prefix}.merged.matrix.csv"))?;
+    info!("[1/4] Merged matrix: {} variant(s) x {} read(s); HF recomputed from it.", raw.variants.len(), raw.reads.len());
+    let hf = HfFilter::FromMatrix { min: min_hf, max: max_hf };
+    run(raw, hf, fp_rate, fn_rate, hp_rates, tracts, include_non_snvs, mcmc_iterations, mcmc_chains, debug, output_prefix)
+}
+
+/// Filter `raw`, infer the tree and write every output.
+fn run(
+    raw: RawMatrix,
+    hf: HfFilter,
+    fp_rate: f64,
+    fn_rate: f64,
+    hp_rates: (f64, f64),
+    tracts: &[crate::tracts::Tract],
+    include_non_snvs: bool,
+    mcmc_iterations: usize,
+    mcmc_chains: usize,
+    debug: bool,
+    output_prefix: &str,
+) -> Result<()> {
     let homoplasmic = hf.homoplasmic_variants(&raw);
     // Only copy the full matrix when constructing collapsed tract alleles.
     let collapsed;
@@ -1735,5 +1926,98 @@ mod tests {
         // A ceiling below 0.50 drops both tract alleles even on the VCF path.
         assert_eq!(kept(vcf(0.4)), vec!["m.3243A>G"]);
         assert!(kept(HfFilter::FromMatrix { min: 0.2, max: 0.4 }).is_empty());
+    }
+
+    fn sample(name: &str, variants: &[&str], rows: &[&str], pass: Option<&[&str]>) -> SampleMatrix {
+        let mut m = raw(variants, rows);
+        m.reads = (0..m.reads.len()).map(|i| format!("r{i}")).collect();
+        SampleMatrix {
+            name: name.into(),
+            raw: m,
+            pass: pass.map(|p| p.iter().map(|v| v.to_string()).collect()),
+        }
+    }
+
+    #[test]
+    fn downsample_keeps_target_reads_in_order_and_is_seeded() {
+        let mut a = raw(&["m.10A>G", "m.20C>T"], &["0101010101", "1100110011"]);
+        let full = a.clone();
+        let mut b = a.clone();
+        downsample_reads(&mut a, 4, 7);
+        downsample_reads(&mut b, 4, 7);
+        assert_eq!(a, b);
+        assert_eq!(a.reads.len(), 4);
+        assert!(a.data.iter().all(|row| row.len() == 4));
+        let idx: Vec<usize> = a.reads.iter().map(|r| full.reads.iter().position(|f| f == r).unwrap()).collect();
+        assert!(idx.windows(2).all(|w| w[0] < w[1]));
+        for (row, full_row) in a.data.iter().zip(&full.data) {
+            assert_eq!(*row, idx.iter().map(|&i| full_row[i]).collect::<Vec<_>>());
+        }
+        let mut small = full.clone();
+        downsample_reads(&mut small, 10, 7);
+        assert_eq!(small, full);
+    }
+
+    #[test]
+    fn merge_fills_reference_only_between_covered_flanks() {
+        // Mother has rows at 100 and 300; the father's private 200 lies between them, 400 beyond.
+        let mother = sample("M", &["m.100A>G", "m.300C>T"], &["11.", "1.1"], None);
+        let father = sample("F", &["m.200G>A", "m.400T>C"], &["11", "1."], None);
+        let merged = merge_samples(&[mother, father]);
+        assert_eq!(merged.variants, ["m.100A>G", "m.200G>A", "m.300C>T", "m.400T>C"]);
+        assert_eq!(merged.reads, ["M:r0", "M:r1", "M:r2", "F:r0", "F:r1"]);
+        let cells = |s: &str| s.chars().map(|c| c.to_digit(10).map(|d| d as u8)).collect::<Vec<_>>();
+        // 100: father flanks wrap around (400 | 200).
+        assert_eq!(merged.data[0], cells("11.0."));
+        // 200: only mother read 0 covers both 100 and 300.
+        assert_eq!(merged.data[1], cells("0..11"));
+        assert_eq!(merged.data[2], cells("1.10."));
+        // 400: mother flanks wrap around (300 | 100).
+        assert_eq!(merged.data[3], cells("0..1."));
+    }
+
+    #[test]
+    fn merge_keeps_non_pass_rows_only_when_another_sample_contributes_them() {
+        let a = sample("A", &["m.100A>G", "m.200G>A"], &["10", "01"], Some(&["m.100A>G"]));
+        let b = sample("B", &["m.200G>A", "m.300C>T"], &["11", "10"], Some(&["m.200G>A"]));
+        let merged = merge_samples(&[a, b]);
+        // 300 is PASS nowhere; 200 is PASS in B only, and A keeps its own calls for it.
+        assert_eq!(merged.variants, ["m.100A>G", "m.200G>A"]);
+        assert_eq!(merged.data[1], vec![Some(0), Some(1), Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn start_multi_balances_reads_and_writes_merged_matrix() {
+        let dir = std::env::temp_dir().join(format!("himito_multi_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |file: &str, n: usize, rows: &[(&str, &dyn Fn(usize) -> u8)]| {
+            let path = dir.join(file);
+            let mut text = format!(",{}\n", (0..n).map(|i| format!("r{i}")).collect::<Vec<_>>().join(","));
+            for (name, call) in rows {
+                text += &format!("{name},{}\n", (0..n).map(|i| call(i).to_string()).collect::<Vec<_>>().join(","));
+            }
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let one = |_: usize| 1u8;
+        let half = |i: usize| (i % 2) as u8;
+        let father = write("f.csv", 40, &[("m.73A>G", &one), ("m.5000A>G", &one), ("m.16519T>C", &one)]);
+        let mother = write("m.csv", 20, &[("m.73A>G", &one), ("m.3243A>G", &half), ("m.16519T>C", &one)]);
+        let child = write("c.csv", 10, &[("m.73A>G", &one), ("m.3243A>G", &half), ("m.16519T>C", &one)]);
+        let prefix = dir.join("trio").to_str().unwrap().to_string();
+        let names: Vec<String> = ["Father", "Mother", "Proband"].iter().map(|s| s.to_string()).collect();
+        start_multi(&[&father, &mother, &child], &[], &names, Some(1), 0.01, 0.95, 0.01, 0.1, (0.01, 0.1),
+            &[], false, 20, 1, false, &prefix).unwrap();
+        let merged = read_raw_matrix(File::open(format!("{prefix}.merged.matrix.csv")).unwrap()).unwrap();
+        assert_eq!(merged.reads.len(), 30);
+        for name in &names {
+            assert_eq!(merged.reads.iter().filter(|r| r.starts_with(&format!("{name}:"))).count(), 10);
+        }
+        // The father's private allele is reference in the maternal line, not missing.
+        let private = merged.variants.iter().position(|v| v == "m.5000A>G").unwrap();
+        assert_eq!(row_hf(&merged.data[private]), (10, 20, 1.0 / 3.0));
+        assert!(start_multi(&[&father, &mother], &[], &names, Some(1), 0.01, 0.95, 0.01, 0.1, (0.01, 0.1),
+            &[], false, 20, 1, false, &prefix).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

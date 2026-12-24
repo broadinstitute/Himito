@@ -151,6 +151,14 @@ enum Commands {
         /// PacBio opt-in: admit out-of-tract small indels with HF ≥ this (still < indel_false_threshold)
         #[clap(long, value_parser, hide = true)]
         indel_linked_min_hf: Option<f64>,
+
+        /// detect reads of a second mtDNA haplotype (contamination or mixture) and label their variants FILTER Second_haplotype; they are left out of the read x variant matrix
+        #[clap(long, action)]
+        flag_second_haplotype: bool,
+
+        /// with --flag-second-haplotype: keep those reads and variants in the read x variant matrix
+        #[clap(long, action, requires = "flag_second_haplotype")]
+        report_second_haplotype: bool,
     },
 
     /// Filter reads derived from Numts
@@ -364,6 +372,14 @@ enum Commands {
         /// PacBio opt-in: admit out-of-tract small indels with HF ≥ this (still < indel_false_threshold)
         #[clap(long, value_parser, hide = true)]
         indel_linked_min_hf: Option<f64>,
+
+        /// detect reads of a second mtDNA haplotype (contamination or mixture) and label their variants FILTER Second_haplotype; they are left out of the read x variant matrix
+        #[clap(long, action)]
+        flag_second_haplotype: bool,
+
+        /// with --flag-second-haplotype: keep those reads and variants in the read x variant matrix
+        #[clap(long, action, requires = "flag_second_haplotype")]
+        report_second_haplotype: bool,
     },
 
     /// Extract Major Haplotype as Fasta file from Graph
@@ -482,13 +498,25 @@ enum Commands {
     /// Infer mitochondrial lineage from read haplotypes using heteroplasmic SNVs by default
     #[clap(arg_required_else_help = true)]
     Lineage {
-        /// Himito matrix CSV (<prefix>.matrix.csv)
-        #[clap(short, long, value_parser, required = true)]
-        matrix_file: PathBuf,
+        /// Himito matrix CSV (<prefix>.matrix.csv); several, one per sample, for a joint tree
+        #[clap(short, long, short_alias = 'i', alias = "input", value_parser, required = true, num_args = 1..)]
+        matrix_file: Vec<PathBuf>,
 
-        /// Himito VCF; restricts the analysis to its heteroplasmic sites
-        #[clap(short, long, value_parser)]
-        vcf_file: Option<PathBuf>,
+        /// Himito VCF; restricts the analysis to its heteroplasmic sites (several matrices: one VCF each, PASS alleles only)
+        #[clap(short, long, value_parser, num_args = 1..)]
+        vcf_file: Vec<PathBuf>,
+
+        /// sample names, one per matrix in the same order; reads become <sample>:<read>
+        #[clap(short, long, value_parser, num_args = 1..)]
+        sample_names: Vec<String>,
+
+        /// keep every read of every sample instead of downsampling to the smallest sample
+        #[clap(long, action)]
+        no_downsample: bool,
+
+        /// seed of the per-sample read downsampling
+        #[clap(long, value_parser, default_value_t = 42, hide_short_help = true)]
+        downsample_seed: u64,
 
         /// sequencing data type; sets the SCITE error-rate preset
         #[clap(
@@ -621,6 +649,8 @@ fn main() {
             no_linkage_rescue: _,
             denoise_keep_vaf,
             indel_linked_min_hf,
+            flag_second_haplotype,
+            report_second_haplotype,
         } => {
             let left_align = !no_left_align;
             let (p_value_threshold, frequency_threshold, permutation_frequency_threshold) =
@@ -685,6 +715,8 @@ fn main() {
                 left_align,
                 linkage_rescue,
                 indel_linked_min_hf,
+                flag_second_haplotype,
+                report_second_haplotype,
             );
             let methyl_output = output_prefix.with_extension("bed");
             methyl::start(&graph_output, &mt_output, &methyl_output, threshold_methylation_prob, false);
@@ -776,6 +808,8 @@ fn main() {
             linkage_rescue,
             no_linkage_rescue: _,
             indel_linked_min_hf,
+            flag_second_haplotype,
+            report_second_haplotype,
         } => {
             if bam.is_none() && snv_min_base_quality.unwrap_or(0) > 0 {
                 eprintln!("--snv-min-base-quality requires --bam for a positive cutoff");
@@ -806,6 +840,8 @@ fn main() {
                 left_align,
                 linkage_rescue,
                 indel_linked_min_hf,
+                flag_second_haplotype,
+                report_second_haplotype,
             );
         }
 
@@ -878,6 +914,9 @@ fn main() {
         Commands::Lineage {
             matrix_file,
             vcf_file,
+            sample_names,
+            no_downsample,
+            downsample_seed,
             min_hf,
             max_hf,
             data_type,
@@ -896,10 +935,14 @@ fn main() {
                 eprintln!("Error running lineage analysis: --min-hf ({min_hf}) must be below --max-hf ({max_hf})");
                 std::process::exit(2);
             }
-            let matrix_file = matrix_file.to_str().expect("matrix-file path is not valid UTF-8");
-            let vcf_file = vcf_file
-                .as_deref()
-                .map(|p| p.to_str().expect("vcf-file path is not valid UTF-8"));
+            let matrix_files: Vec<&str> = matrix_file
+                .iter()
+                .map(|p| p.to_str().expect("matrix-file path is not valid UTF-8"))
+                .collect();
+            let vcf_files: Vec<&str> = vcf_file
+                .iter()
+                .map(|p| p.to_str().expect("vcf-file path is not valid UTF-8"))
+                .collect();
             let (fp_rate, fn_rate) =
                 lineage::resolve_error_rates(&data_type, fp_rate, fn_rate);
             let hp_rates = lineage::resolve_hp_rates(fp_rate, fn_rate, hp_fp_rate, hp_fn_rate);
@@ -909,21 +952,47 @@ fn main() {
             } else {
                 &[]
             };
-            if let Err(e) = lineage::start(
-                matrix_file,
-                vcf_file,
-                min_hf,
-                max_hf,
-                fp_rate,
-                fn_rate,
-                hp_rates,
-                tracts,
-                include_non_snvs,
-                mcmc_iterations,
-                mcmc_chains,
-                debug,
-                &output_prefix,
-            ) {
+            let result = if matrix_files.len() == 1 {
+                if vcf_files.len() > 1 {
+                    eprintln!("Error running lineage analysis: {} VCFs given for one matrix", vcf_files.len());
+                    std::process::exit(2);
+                }
+                // A single sample keeps its read names; --sample-names and downsampling do not apply.
+                lineage::start(
+                    matrix_files[0],
+                    vcf_files.first().copied(),
+                    min_hf,
+                    max_hf,
+                    fp_rate,
+                    fn_rate,
+                    hp_rates,
+                    tracts,
+                    include_non_snvs,
+                    mcmc_iterations,
+                    mcmc_chains,
+                    debug,
+                    &output_prefix,
+                )
+            } else {
+                lineage::start_multi(
+                    &matrix_files,
+                    &vcf_files,
+                    &sample_names,
+                    (!no_downsample).then_some(downsample_seed),
+                    min_hf,
+                    max_hf,
+                    fp_rate,
+                    fn_rate,
+                    hp_rates,
+                    tracts,
+                    include_non_snvs,
+                    mcmc_iterations,
+                    mcmc_chains,
+                    debug,
+                    &output_prefix,
+                )
+            };
+            if let Err(e) = result {
                 eprintln!("Error running lineage analysis: {:#}", e);
                 std::process::exit(1);
             }

@@ -93,5 +93,11 @@ Options:
           
           [default: 0.03]
 
+      --flag-second-haplotype
+          detect reads of a second mtDNA haplotype (contamination or mixture) and label their variants FILTER Second_haplotype; they are left out of the read x variant matrix
+
+      --report-second-haplotype
+          with --flag-second-haplotype: keep those reads and variants in the read x variant matrix
+
   -h, --help
           Print help (see a summary with '-h')

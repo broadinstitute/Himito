@@ -470,6 +470,7 @@ fn format_vcf_record(
     indel_false_threshold: f64,
     skip_indel_artifact: bool,
     rescue: Option<&LinkCall>,
+    second_haplotype: bool,
 ) -> String {
     let allele_frequency = if read_depth == 0 {
         0.0
@@ -496,6 +497,9 @@ fn format_vcf_record(
     }
     if is_small_indel && allele_frequency < indel_false_threshold as f32 && !skip_indel_artifact {
         filters.push("Potential_Artifact".to_string());
+    }
+    if second_haplotype {
+        filters.push(SECOND_HAP_FILTER.to_string());
     }
     let filter = if filters.is_empty() {
         "PASS".to_string()
@@ -616,8 +620,208 @@ fn link_variant(l: &LinkCall) -> Variant {
     }
 }
 
-fn format_link_record(l: &LinkCall) -> String {
-    format_vcf_record(&link_variant(l), l.dp as usize, 0.0, false, Some(l))
+fn format_link_record(l: &LinkCall, second_hap: &HashSet<String>) -> String {
+    let v = link_variant(l);
+    let flagged = second_hap.contains(&generate_variant_name(&v));
+    format_vcf_record(&v, l.dp as usize, 0.0, false, Some(l), flagged)
+}
+
+// ---- Second haplotype (contamination or mixture) ----
+
+/// VCF FILTER of variants carried by the reads of a second mtDNA haplotype.
+pub const SECOND_HAP_FILTER: &str = "Second_haplotype";
+/// Linked, well-separated SNV sites at which a second haplotype must differ from the sample's own.
+const SECOND_HAP_MIN_SITES: usize = 4;
+/// Of those, sites where the sample's own allele is the variant and the second haplotype is REF.
+const SECOND_HAP_MIN_REF_SITES: usize = 2;
+/// Reads that must carry the second haplotype.
+const SECOND_HAP_MIN_READS: usize = 3;
+/// Two sites are linked when the same reads carry the non-consensus allele at both (Jaccard).
+const SECOND_HAP_LINK_JACCARD: f64 = 0.8;
+/// Linked sites closer than this count as one locus.
+const SECOND_HAP_MIN_SPACING: usize = 50;
+/// A read is assigned when it carries this fraction of the covered block sites; a variant when
+/// this fraction of its alt reads are assigned reads.
+const SECOND_HAP_FRAC: f64 = 0.8;
+const SECOND_HAP_MIN_COVER: usize = 10;
+/// Foreign haplotypes are peeled off one round at a time.
+const SECOND_HAP_MAX_ROUNDS: usize = 8;
+
+/// Reads of a second mtDNA haplotype in the sample, and the variants they carry.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct SecondHaplotype {
+    pub reads: HashSet<String>,
+    pub variants: HashSet<String>,
+}
+
+/// Find a second haplotype in a variant x read matrix (NaN missing, 0 REF, 1 ALT).
+///
+/// The sample's own haplotype is the consensus: ALT where an SNV has HF >= 0.5, REF elsewhere.
+/// Reads of a second haplotype are REF at the sample's own (homoplasmic) variants and carry
+/// variants of their own, and all of those differences sit on the same reads. So the
+/// non-consensus alleles are grouped by the reads that carry them, and a group is a second
+/// haplotype when it spans `SECOND_HAP_MIN_SITES` separated sites, `SECOND_HAP_MIN_REF_SITES`
+/// of them reversions of the sample's own variants to REF. A lineage that arose inside the
+/// sample keeps every homoplasmic variant, so it has no such reversions.
+///
+/// With several foreign haplotypes, one that is close to the sample's own shares part of those
+/// variants and is hidden behind the others, so the search repeats on the reads that are left
+/// until no further haplotype is found.
+pub(crate) fn detect_second_haplotype(
+    matrix: &Array2<f64>,
+    variants: &[Variant],
+    reads: &[String],
+    ref_name: &str,
+) -> SecondHaplotype {
+    let mut cols: HashSet<usize> = HashSet::new();
+    for _ in 0..SECOND_HAP_MAX_ROUNDS {
+        let left: Vec<usize> = (0..reads.len()).filter(|c| !cols.contains(c)).collect();
+        let sub = matrix.select(Axis(1), &left);
+        let names: Vec<String> = left.iter().map(|&c| reads[c].clone()).collect();
+        let found = second_haplotype_round(&sub, variants, &names, ref_name);
+        if found.is_empty() {
+            break;
+        }
+        cols.extend(found.into_iter().map(|c| left[c]));
+    }
+    if cols.is_empty() {
+        return SecondHaplotype::default();
+    }
+
+    // Any variant (indels included) whose alt allele sits on the assigned reads.
+    let mut flagged = HashSet::new();
+    for (row, v) in variants.iter().enumerate() {
+        let alt: Vec<usize> = matrix.row(row).iter().enumerate().filter(|(_, x)| **x == 1.0).map(|(c, _)| c).collect();
+        let on_second = alt.iter().filter(|c| cols.contains(c)).count();
+        if alt.len() >= 2 && on_second as f64 >= SECOND_HAP_FRAC * alt.len() as f64 {
+            flagged.insert(generate_variant_name(v));
+        }
+    }
+    SecondHaplotype { reads: cols.into_iter().map(|c| reads[c].clone()).collect(), variants: flagged }
+}
+
+/// One round: the columns of `matrix` that belong to a haplotype other than the consensus of its reads.
+fn second_haplotype_round(
+    matrix: &Array2<f64>,
+    variants: &[Variant],
+    reads: &[String],
+    ref_name: &str,
+) -> HashSet<usize> {
+    // Candidate rows: SNVs with enough coverage and enough reads carrying the non-consensus allele.
+    struct Site { row: usize, pos: usize, own_is_alt: bool, minor: Vec<usize> }
+    let mut sites: Vec<Site> = Vec::new();
+    for (row, v) in variants.iter().enumerate() {
+        if v.variant_type != "SNP" || !is_snp_variant(v) {
+            continue;
+        }
+        let vals = matrix.row(row);
+        let alt = vals.iter().filter(|x| **x == 1.0).count();
+        let cover = vals.iter().filter(|x| !x.is_nan()).count();
+        if cover < SECOND_HAP_MIN_COVER {
+            continue;
+        }
+        let own_is_alt = alt * 2 >= cover;
+        let want = if own_is_alt { 0.0 } else { 1.0 };
+        let minor: Vec<usize> = vals.iter().enumerate()
+            .filter(|(c, x)| **x == want && reads[*c] != ref_name)
+            .map(|(c, _)| c)
+            .collect();
+        if minor.len() >= SECOND_HAP_MIN_READS {
+            sites.push(Site { row, pos: v.pos, own_is_alt, minor });
+        }
+    }
+    let n = sites.len();
+    if n < SECOND_HAP_MIN_SITES {
+        return HashSet::new();
+    }
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for a in 0..n {
+        let set_a: HashSet<usize> = sites[a].minor.iter().copied().collect();
+        for b in (a + 1)..n {
+            let both = sites[b].minor.iter().filter(|c| set_a.contains(c)).count();
+            if both < SECOND_HAP_MIN_READS {
+                continue;
+            }
+            // Carriers of one site that cover the other without carrying its non-consensus allele.
+            let only_a = sites[a].minor.iter().filter(|&&c| !matrix[[sites[b].row, c]].is_nan()).count() - both;
+            let only_b = sites[b].minor.iter().filter(|&&c| !matrix[[sites[a].row, c]].is_nan()).count() - both;
+            if both as f64 / (both + only_a + only_b) as f64 >= SECOND_HAP_LINK_JACCARD {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                parent[ra] = rb;
+            }
+        }
+    }
+    let mut blocks: HashMap<usize, Vec<usize>> = HashMap::new();
+    for a in 0..n {
+        let root = find(&mut parent, a);
+        blocks.entry(root).or_default().push(a);
+    }
+
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for block in blocks.values() {
+        let mut pos: Vec<usize> = block.iter().map(|&a| sites[a].pos).collect();
+        pos.sort_unstable();
+        let mut loci = 0;
+        let mut last: Option<usize> = None;
+        for p in pos {
+            if last.map_or(true, |l| p - l >= SECOND_HAP_MIN_SPACING) {
+                loci += 1;
+                last = Some(p);
+            }
+        }
+        let reversions = block.iter().filter(|&&a| sites[a].own_is_alt).count();
+        if loci < SECOND_HAP_MIN_SITES || reversions < SECOND_HAP_MIN_REF_SITES {
+            continue;
+        }
+        let mut carried: HashMap<usize, usize> = HashMap::new();
+        for &a in block {
+            for &c in &sites[a].minor {
+                *carried.entry(c).or_default() += 1;
+            }
+        }
+        let members: Vec<usize> = carried.into_iter()
+            .filter(|&(c, k)| {
+                let covered = block.iter().filter(|&&a| !matrix[[sites[a].row, c]].is_nan()).count();
+                k >= 2 && k as f64 >= SECOND_HAP_FRAC * covered as f64
+            })
+            .map(|(c, _)| c)
+            .collect();
+        if members.len() >= SECOND_HAP_MIN_READS {
+            groups.push(members);
+        }
+    }
+    // Near an even split the consensus flips between the two haplotypes and both form a group:
+    // the larger one is the sample's own.
+    groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
+    let total: HashSet<usize> = groups.iter().flatten().copied().collect();
+    let skip = if total.len() * 2 > reads.len() { 1 } else { 0 };
+    groups.iter().skip(skip).flatten().copied().collect()
+}
+
+/// The matrix without the second-haplotype reads (columns) and variants (rows).
+fn without_second_haplotype(
+    matrix: &Array2<f64>,
+    variants: &[Variant],
+    reads: &[String],
+    second: &SecondHaplotype,
+) -> (Array2<f64>, Vec<Variant>, Vec<String>) {
+    let rows: Vec<usize> = (0..variants.len())
+        .filter(|&r| !second.variants.contains(&generate_variant_name(&variants[r])))
+        .collect();
+    let cols: Vec<usize> = (0..reads.len()).filter(|&c| !second.reads.contains(&reads[c])).collect();
+    (
+        matrix.select(Axis(0), &rows).select(Axis(1), &cols),
+        rows.iter().map(|&r| variants[r].clone()).collect(),
+        cols.iter().map(|&c| reads[c].clone()).collect(),
+    )
 }
 
 pub(crate) fn write_vcf(
@@ -632,7 +836,12 @@ pub(crate) fn write_vcf(
     links: Option<&RescuedCalls>,
     snv_counts: Option<&SnvCounts>,
     indel_artifact_exempt: &HashSet<String>,
+    // Variants to label `Second_haplotype`; `None` when the detection is off.
+    second_hap: Option<&HashSet<String>>,
 ) -> std::io::Result<()> {
+    let no_second_hap = HashSet::new();
+    let declare_second_hap = second_hap.is_some();
+    let second_hap = second_hap.unwrap_or(&no_second_hap);
     let mut file = File::create(Path::new(output_file))?;
 
     // Write VCF header
@@ -677,6 +886,12 @@ pub(crate) fn write_vcf(
         file,
         "##FILTER=<ID=Strand_bias,Description=\"Alt-supporting reads are significantly skewed toward one strand relative to the reads covering the site\">"
     )?;
+    if declare_second_hap {
+    writeln!(
+        file,
+        "##FILTER=<ID={SECOND_HAP_FILTER},Description=\"Alt allele carried by reads of a second mtDNA haplotype in the sample (contamination or mixture): reads that are REF at the sample's own variants and share a linked set of other variants\">"
+    )?;
+    }
     writeln!(
         file,
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{}",
@@ -703,7 +918,7 @@ pub(crate) fn write_vcf(
     let mut li = 0;
     for variant in sorted_variants {
         while li < sorted_links.len() && sorted_links[li].pos + 1 < vcf_pos(&variant) {
-            writeln!(file, "{}", format_link_record(sorted_links[li]))?;
+            writeln!(file, "{}", format_link_record(sorted_links[li], second_hap))?;
             li += 1;
         }
         let name = generate_variant_name(&variant);
@@ -715,11 +930,11 @@ pub(crate) fn write_vcf(
             file,
             "{}",
             format_vcf_record(&variant, depth, indel_false_threshold, skip,
-                links.and_then(|r| r.promoted.get(&name)))
+                links.and_then(|r| r.promoted.get(&name)), second_hap.contains(&name))
         )?;
     }
     for l in &sorted_links[li..] {
-        writeln!(file, "{}", format_link_record(l))?;
+        writeln!(file, "{}", format_link_record(l, second_hap))?;
     }
 
     Ok(())
@@ -1897,6 +2112,10 @@ pub fn start(
     left_align: bool,
     linkage_rescue: bool,
     indel_linked_min_hf: Option<f64>,
+    // Detect reads of a second mtDNA haplotype and label their variants `Second_haplotype`.
+    flag_second_haplotype: bool,
+    // With the detection on: keep those reads and variants in the final read x variant matrix.
+    report_second_haplotype: bool,
 ) {
     // reference fasta information
     let ref_reader = Reader::from_file(fasta_reference).unwrap();
@@ -2046,6 +2265,41 @@ pub fn start(
         .map(generate_variant_name)
         .collect();
 
+    // Final read x variant matrix, from BAM genotypes when there is a BAM.
+    let (final_matrix, final_vars, final_reads) = if let Some((reads, cover)) = &genotypes {
+        let mut retained = permu_filtered_var.clone();
+        retained.extend(new_links.added.iter().map(link_variant));
+        let (matrix, variants, names) = construct_matrix(reads, cover, &retained, false);
+        println!("Genotyped {} variants x {} reads from BAM", variants.len(), names.len());
+        (matrix, variants, names)
+    } else {
+        (filtered_matrix, permu_filtered_var.clone(), read_set)
+    };
+
+    // Reads of a second mtDNA haplotype (contamination or mixture) and the variants they carry.
+    let second = if flag_second_haplotype {
+        detect_second_haplotype(&final_matrix, &final_vars, &final_reads, &ref_header)
+    } else {
+        SecondHaplotype::default()
+    };
+    if !second.reads.is_empty() {
+        println!(
+            "Second haplotype: {} of {} reads ({:.2}%); {} variants flagged {}; {} the matrix",
+            second.reads.len(),
+            final_reads.len(),
+            100.0 * second.reads.len() as f64 / final_reads.len().max(1) as f64,
+            second.variants.len(),
+            SECOND_HAP_FILTER,
+            if report_second_haplotype { "kept in" } else { "removed from" },
+        );
+        let mut names: Vec<&String> = second.reads.iter().collect();
+        names.sort();
+        let list = names.iter().map(|n| format!("{n}\n")).collect::<String>();
+        if let Err(e) = std::fs::write(output_file.with_extension("second_hap_reads.txt"), list) {
+            eprintln!("Error writing second-haplotype read list: {e}");
+        }
+    }
+
     // write filtered vcf
     let _ = write_vcf(
         &permu_filtered_var,
@@ -2059,16 +2313,14 @@ pub fn start(
         link_calls.as_ref().map(|_| &new_links),
         snv_counts.as_ref(),
         &indel_artifact_exempt,
+        flag_second_haplotype.then_some(&second.variants),
     );
     let output = output_file.with_extension("matrix.csv");
-    let result = if let Some((reads, cover)) = genotypes {
-        let mut retained = permu_filtered_var;
-        retained.extend(new_links.added.iter().map(link_variant));
-        let (matrix, variants, names) = construct_matrix(&reads, &cover, &retained, false);
-        println!("Genotyped {} variants x {} reads from BAM", variants.len(), names.len());
-        write_matrix_to_csv(&matrix, &variants, &names, output)
+    let result = if report_second_haplotype || second.reads.is_empty() {
+        write_matrix_to_csv(&final_matrix, &final_vars, &final_reads, output)
     } else {
-        write_matrix_to_csv(&filtered_matrix, &permu_filtered_var, &read_set, output)
+        let (matrix, variants, names) = without_second_haplotype(&final_matrix, &final_vars, &final_reads, &second);
+        write_matrix_to_csv(&matrix, &variants, &names, output)
     };
     if let Err(e) = result {
         eprintln!("Error writing matrix: {e}");
@@ -2713,7 +2965,7 @@ mod tests {
         for left_align in [true, false] {
             let path = std::env::temp_dir().join(format!("himito_left_align_{left_align}_{}.vcf", std::process::id()));
             let coverage: HashMap<usize, usize> = [(5, 30)].into_iter().collect();
-            write_vcf(&[del_at(HOMOPOLYMER_REF, 5, 1, 3)], &coverage, &path, "s1", "chrM", 10, 0.1, left_align, None, None, &HashSet::new()).unwrap();
+            write_vcf(&[del_at(HOMOPOLYMER_REF, 5, 1, 3)], &coverage, &path, "s1", "chrM", 10, 0.1, left_align, None, None, &HashSet::new(), None).unwrap();
             let vcf = std::fs::read_to_string(&path).unwrap();
             assert_eq!(vcf.contains("##HimitoNormalization=left-aligned"), left_align);
         }
@@ -2721,9 +2973,9 @@ mod tests {
 
     #[test]
     fn small_indel_at_ont_threshold_passes_above_and_is_artifact_below() {
-        let rec = format_vcf_record(&var(100, "GA", "G", 18), 100, 0.15, false, None);
+        let rec = format_vcf_record(&var(100, "GA", "G", 18), 100, 0.15, false, None, false);
         assert!(rec.contains("\tPASS\t"), "HF 0.18 should pass at 0.15: {rec}");
-        let rec = format_vcf_record(&var(100, "GA", "G", 11), 100, 0.15, false, None);
+        let rec = format_vcf_record(&var(100, "GA", "G", 11), 100, 0.15, false, None, false);
         assert!(rec.contains("Potential_Artifact"), "HF 0.11 should be flagged: {rec}");
     }
 
@@ -2900,7 +3152,7 @@ mod tests {
         let (matrix, _, reads) = construct_matrix(&alt, &cover, &kept, false);
         assert_eq!(reads, ["r_alt", "r_ref", "r_split"]);
         assert_eq!(matrix.row(0).to_vec(), [1.0, 0.0, 1.0]);
-        assert!(format_vcf_record(&kept[0], depth[&kept[0].pos], 0.15, false, None)
+        assert!(format_vcf_record(&kept[0], depth[&kept[0].pos], 0.15, false, None, false)
             .contains("\tDP=50\tGT:AD:HF\t1:5:0.1"));
     }
 
@@ -2981,5 +3233,122 @@ mod tests {
         let (matrix, _, reads) = construct_matrix(&alt, &cover, &[variant], false);
         assert_eq!(reads, ["r_alt", "r_ref", "r_split"]);
         assert_eq!(matrix.row(0).to_vec(), [1.0, 0.0, 1.0]);
+    }
+    /// Variant x read matrix from `(pos, alt reads)` rows over `n` full-length reads `r000..`;
+    /// reads listed in `missing` are uncovered at every site.
+    fn sh_matrix(n: usize, rows: &[(usize, Vec<usize>)], missing: &[usize]) -> (Array2<f64>, Vec<Variant>, Vec<String>) {
+        let reads: Vec<String> = (0..n).map(|i| format!("r{i:03}")).collect();
+        let vars: Vec<Variant> = rows.iter().map(|(p, alt)| var(*p, "A", "G", alt.len())).collect();
+        let mut m = Array2::<f64>::zeros((rows.len(), n));
+        for (r, (_, alt)) in rows.iter().enumerate() {
+            for &c in alt { m[[r, c]] = 1.0; }
+            for &c in missing { m[[r, c]] = f64::NAN; }
+        }
+        (m, vars, reads)
+    }
+    fn names(xs: &[usize]) -> HashSet<String> { xs.iter().map(|i| format!("r{i:03}")).collect() }
+
+    #[test]
+    fn second_haplotype_reads_are_ref_at_own_variants_and_share_linked_variants() {
+        // 100 reads; reads 0..5 are foreign: REF at three of the sample's own homoplasmic variants,
+        // ALT at three variants of their own. Site 500 is shared by both haplotypes.
+        let foreign: Vec<usize> = (0..5).collect();
+        let own: Vec<usize> = (5..100).collect();
+        let all: Vec<usize> = (0..100).collect();
+        let rows = vec![
+            (500, all.clone()),
+            (1000, own.clone()), (3000, own.clone()), (6000, own.clone()),
+            (9000, foreign.clone()), (12000, foreign.clone()), (15000, foreign.clone()),
+            (7000, vec![50, 51, 52, 53]), // an ordinary heteroplasmy on the sample's own reads
+        ];
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        let found = detect_second_haplotype(&m, &vars, &reads, "chrM");
+        assert_eq!(found.reads, names(&foreign));
+        let expect: HashSet<String> = ["m.9001A>G", "m.12001A>G", "m.15001A>G"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(found.variants, expect, "own, shared and unrelated variants stay unflagged");
+
+        // Default matrix drops the foreign reads and their variants; nothing else changes.
+        let (m2, v2, r2) = without_second_haplotype(&m, &vars, &reads, &found);
+        assert_eq!((m2.nrows(), m2.ncols(), v2.len(), r2.len()), (5, 95, 5, 95));
+        assert!(r2.iter().all(|r| !found.reads.contains(r)));
+        assert_eq!(m2.row(1).iter().filter(|x| **x == 1.0).count(), 95);
+    }
+
+    #[test]
+    fn a_lineage_inside_the_sample_is_not_a_second_haplotype() {
+        // Six perfectly linked private variants on 20 reads that keep every homoplasmic variant:
+        // linked heteroplasmies without reversions are a lineage.
+        let all: Vec<usize> = (0..100).collect();
+        let clade: Vec<usize> = (0..20).collect();
+        let mut rows = vec![(1000, all.clone()), (3000, all.clone()), (6000, all.clone())];
+        rows.extend([2000, 4000, 8000, 10000, 12000, 14000].iter().map(|&p| (p, clade.clone())));
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        assert_eq!(detect_second_haplotype(&m, &vars, &reads, "chrM"), SecondHaplotype::default());
+
+        // Scattered REF calls at homoplasmic sites (errors on different reads) are not linked either.
+        let rows: Vec<(usize, Vec<usize>)> = (0..6)
+            .map(|k| (1000 + 2000 * k, (0..100).filter(|c| (c + 17 * k) % 25 != 0).collect()))
+            .collect();
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        assert_eq!(detect_second_haplotype(&m, &vars, &reads, "chrM"), SecondHaplotype::default());
+    }
+
+    #[test]
+    fn second_haplotype_handles_high_fractions_clusters_and_the_reference_read() {
+        // 38% contamination: the sample's own variants are no longer homoplasmic but still the consensus.
+        let foreign: Vec<usize> = (0..38).collect();
+        let own: Vec<usize> = (38..100).collect();
+        let rows = vec![
+            (1000, own.clone()), (3000, own.clone()), (6000, own.clone()),
+            (9000, foreign.clone()), (12000, foreign.clone()), (15000, foreign.clone()),
+        ];
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        assert_eq!(detect_second_haplotype(&m, &vars, &reads, "chrM").reads, names(&foreign));
+
+        // The same differences packed within 50 bp are one locus, not a haplotype.
+        let near: Vec<(usize, Vec<usize>)> = rows.iter().enumerate().map(|(i, (_, a))| (3000 + 5 * i, a.clone())).collect();
+        let (m, vars, reads) = sh_matrix(100, &near, &[]);
+        assert!(detect_second_haplotype(&m, &vars, &reads, "chrM").reads.is_empty());
+
+        // A reference pseudo-read (REF everywhere) never joins, and partial reads are judged on what they cover.
+        let foreign: Vec<usize> = (1..6).collect();
+        let own: Vec<usize> = (6..100).collect();
+        let rows = vec![
+            (1000, own.clone()), (3000, own.clone()), (6000, own.clone()),
+            (9000, foreign.clone()), (12000, foreign.clone()), (15000, foreign.clone()),
+        ];
+        let (m, vars, mut reads) = sh_matrix(100, &rows, &[99]);
+        reads[0] = "chrM".to_string();
+        let found = detect_second_haplotype(&m, &vars, &reads, "chrM");
+        assert_eq!(found.reads, names(&foreign));
+    }
+
+    #[test]
+    fn second_haplotype_flag_joins_other_vcf_filters() {
+        let rec = format_vcf_record(&var(100, "A", "G", 5), 100, 0.15, false, None, true);
+        assert!(rec.contains("\tSecond_haplotype\t"), "{rec}");
+        let rec = format_vcf_record(&var(100, "GA", "G", 5), 100, 0.15, false, None, true);
+        assert!(rec.contains("Potential_Artifact;Second_haplotype"), "{rec}");
+        assert!(format_vcf_record(&var(100, "A", "G", 5), 100, 0.15, false, None, false).contains("\tPASS\t"));
+    }
+    #[test]
+    fn a_rare_haplotype_close_to_the_samples_own_is_found_after_the_others() {
+        // Own reads 50..200; distant foreign reads 0..45; reads 45..50 are a rare haplotype that
+        // shares half of the sample's own variants, so the first round does not assign them.
+        let far: Vec<usize> = (0..45).collect();
+        let near: Vec<usize> = (45..50).collect();
+        let own: Vec<usize> = (50..200).collect();
+        let own_near: Vec<usize> = (45..200).collect();
+        let mut rows: Vec<(usize, Vec<usize>)> = Vec::new();
+        for k in 0..6 { rows.push((500 + 1000 * k, own.clone())); }        // own only
+        for k in 0..6 { rows.push((6500 + 1000 * k, own_near.clone())); }  // own + near
+        for k in 0..4 { rows.push((12600 + 500 * k, far.clone())); }
+        for k in 0..4 { rows.push((14700 + 400 * k, near.clone())); }
+        let (m, vars, reads) = sh_matrix(200, &rows, &[]);
+        let first = second_haplotype_round(&m, &vars, &reads, "chrM");
+        assert_eq!(first.len(), 45, "the close haplotype is hidden in the first round");
+        let found = detect_second_haplotype(&m, &vars, &reads, "chrM");
+        assert_eq!(found.reads, names(&(0..50).collect::<Vec<_>>()));
+        assert_eq!(found.variants.len(), 8);
     }
 }

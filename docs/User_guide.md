@@ -193,6 +193,55 @@ Example:
 ./target/release/Himito call -g HG002_mt.gfa -r rCRS.fasta -s HG002 -d pacbio -o HG002_variants.vcf
 ```
 
+### lineage - Lineage Tree
+
+Infers a mutation tree and a read-level lineage tree from the read x variant matrix of `call`
+or `quick-start`. By default the tree uses heteroplasmic SNVs with HF in
+`[--min-hf, min(--max-hf, 0.95))`. The README describes the outputs; the full option list is in
+[`docs/cli/`](cli/).
+
+```
+./target/release/Himito lineage -m HG002.matrix.csv -v HG002.vcf -o HG002 -d pacbio
+```
+
+#### Joint tree of several samples
+
+Give one matrix per sample to place the reads of several samples (a trio, tissues of one
+donor, time points) on one tree:
+
+```
+./target/release/Himito lineage -m child.evidence_matrix.csv mother.evidence_matrix.csv \
+                                 -v child.vcf mother.vcf \
+                                 -s child mother \
+                                 -o family -d pacbio
+```
+
+- `-m`: one matrix per sample. Use `<prefix>.evidence_matrix.csv` with the VCF, so that a
+  sample keeps its own calls at an allele that passes only in another sample.
+- `-s, --sample-names`: required, one unique name per matrix, in the same order. Reads are
+  renamed `<sample>:<read>` in every output.
+- `-v`: optional. Give either none or one VCF per matrix, in the same order. Each sample then
+  contributes only its PASS alleles. Without VCFs every matrix row is contributed.
+- `-d` and the error rates apply to all samples, so combine samples of one data type.
+
+How the samples are combined:
+
+1. **Downsampling.** Each sample is randomly downsampled to the read count of the smallest
+   sample, so that a deep sample does not dominate the heteroplasmy estimates.
+   `--downsample-seed` (default 42) makes this reproducible; `--no-downsample` keeps every read.
+2. **Merging.** The merged matrix has one row per allele contributed by any sample. Where a
+   sample has no row for an allele, a read is set to reference if the sample's nearest rows on
+   both sides cover that read, and left missing otherwise.
+3. **Heteroplasmy.** HF is recomputed on the merged matrix; the HF values of the VCFs are not
+   used. An allele that is homoplasmic in one sample and absent from another is therefore
+   heteroplasmic in the joint analysis and becomes a tree mutation separating the samples.
+
+The merged input is written to `<output_prefix>.merged.matrix.csv`. All other outputs are the
+same as for one sample.
+
+With a single matrix, `--sample-names`, `--no-downsample` and `--downsample-seed` have no
+effect and read names are left unchanged.
+
 ### asm - Primary Assembly Extraction
 Extracts the major haplotype sequence from the mitochondrial graph.
 

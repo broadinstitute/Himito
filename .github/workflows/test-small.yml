@@ -10,10 +10,11 @@ on:
 permissions:
   contents: read
   
+# Pinned to ubuntu-24.04: on ubuntu-26.04 bindgen 0.69 (rust-htslib 0.49) emits opaque htslib structs and the build fails.
 jobs:
   quick-test:
     name: Quick Integration Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:

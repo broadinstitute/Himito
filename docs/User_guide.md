@@ -159,6 +159,28 @@ Advanced options are hidden from `-h` and listed by `--help`: `-k`, `-m`, `-v`, 
 The strand-bias action, permutation mode and genotyping gates are set by the data-type preset.
 For `ont-denoised`, SNVs skip permutation testing but remain co-occurrence partners for eligible indels. Allele-count, frequency and strand-bias filters still apply. The `ont-r9` and `ont-r10` presets retain SNV permutation testing. Use `call -d ont-denoised` only with a graph built from denoised reads. If denoising fails in `quick-start`, Himito falls back to the raw BAM and the `ont-r10` calling preset.
 
+### Second haplotype (contamination or mixture)
+
+With `--flag-second-haplotype`, Himito looks for reads that are not the sample's own mtDNA:
+reads of another haplotype (REF at the sample's own variants, sharing a linked set of other
+variants) and single reads that revert the sample's homoplasmic variants at four or more
+separated sites. If any are found, every haplotype is called again on its own reads.
+
+The usual outputs (`.vcf`, `.matrix.csv`, `.evidence_matrix.csv`, `.raw_matrix.csv`) then
+describe the sample's own reads only, so AD, DP and HF are not diluted by the foreign reads.
+Each foreign haplotype gets its own `.hapN.vcf` and `.hapN.matrix.csv` (N = 2, 3, …, at most
+eight), which `lineage` takes like any other pair. Every VCF of a split sample carries a header
+line `##HimitoHaplotype=index=N;of=M;reads=R;total=T`, and `.read_assignment.tsv` lists the
+haplotype of each read.
+
+Himito warns when 40% or more of the reads are foreign, because which haplotype is the
+sample's own is then uncertain, and when eight foreign haplotypes were found.
+
+`--report-second-haplotype` only reports: every read is kept, and the foreign variants are
+labelled FILTER `Second_haplotype`.
+
+The assembly (`.fasta`) and methylation (`.bed`) outputs of `quick-start` still use all reads.
+
 With `-d ont-denoised`, `quick-start` and `call --bam` use Q20 or higher bases from the original BAM to recount SNVs after graph filtering. Use `--snv-min-base-quality 30` for Q30 or `--snv-min-base-quality 0` for graph counts. PacBio and raw ONT retain graph counts by default. Without a BAM, `call` uses graph counts and rejects explicit positive cutoffs.
 
 The recount updates SNV DP, AD and HF, and reapplies the configured HF floor (1% by default for ONT). Only aligned A/C/G/T bases with known qualifying quality contribute. If the BAM has no base qualities, or the reference name is not one of its contigs, Himito prints a warning and keeps graph counts. Graph discovery, indel counts and per-read genotype scoring are unchanged. The graph allele-count threshold applies before recounting. A high cutoff can reduce sensitivity at low coverage.
@@ -364,9 +386,13 @@ Many outputs share the same basename you pass with `-o` / `--output-prefix` (`qu
 | `.fasta` | Major-haplotype assembly (`asm` / `quick-start`) |
 | `.vcf` | Variant calls from graph-discovered candidates after genotyping and permutation filtering (`call` / `quick-start`) |
 | `.bed` | Methylation summary (`methyl` / `quick-start`) |
-| `.raw_matrix.csv`, `.matrix.csv` | Per-read variant support matrices written next to the VCF basename (`call` / `quick-start`) |
+| `.raw_matrix.csv` | Graph genotypes of every candidate before strand-bias and permutation filtering (`call` / `quick-start`) |
+| `.matrix.csv` | Read × variant matrix of the PASS records of the VCF (`call` / `quick-start`) |
+| `.evidence_matrix.csv` | The same matrix with every record of the VCF, flagged ones included; for `lineage --collapse-hp` and joint trees, together with the VCF |
+| `.read_assignment.tsv` | With `--flag-second-haplotype`: the haplotype of each read (`1` the sample's own, `2`… foreign, `NA` foreign without a haplotype) |
+| `.hapN.vcf`, `.hapN.matrix.csv` | With `--flag-second-haplotype`, one pair per foreign haplotype, called on its own reads |
 
-The **matrix CSV** has header `variant`, then one column per read name. Each row is a variant identifier. A cell contains `1` for ALT, `0` for a callable non-ALT genotype, or is empty for a missing genotype. `.raw_matrix.csv` is produced before permutation-based filtering. `.matrix.csv` matches the variants retained in the final VCF. For both ONT and PacBio, `.raw_matrix.csv` contains graph genotypes. With a BAM, Himito re-genotypes sites after permutation filtering and rechecks linkage candidates against these genotypes. Counts in the final matrix can differ from the VCF counts.
+The **matrix CSV** has header `variant`, then one column per read name. Each row is a variant identifier. A cell contains `1` for ALT, `0` for a callable non-ALT genotype, or is empty for a missing genotype. `.raw_matrix.csv` is produced before permutation-based filtering. `.matrix.csv` holds the PASS records of the final VCF and `.evidence_matrix.csv` all of its records. For both ONT and PacBio, `.raw_matrix.csv` contains graph genotypes. With a BAM, Himito re-genotypes sites after permutation filtering and rechecks linkage candidates against these genotypes. Counts in the final matrix can differ from the VCF counts.
 
 ### Graph Files (.gfa)
 - Contains the mitochondrial genome graph structure
@@ -453,7 +479,7 @@ chrM	750	.	A	G	.	.	DP=1825	GT:AD:HF	1:1815:0.99452055
 ```
 
 ### Binary matrix for Presence of variants in each read (.csv)
-- Rows: variant identifiers; columns: read IDs; values encode per-read support (see table above). Two files: pre- and post-permutation filter (`.raw_matrix.csv` vs `.matrix.csv`).
+- Rows: variant identifiers; columns: read IDs; values encode per-read support (see table above). Three files: before the strand-bias and permutation filters (`.raw_matrix.csv`), the PASS records of the VCF (`.matrix.csv`) and all of its records (`.evidence_matrix.csv`).
 
 Example (read matrix):
 

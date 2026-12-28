@@ -112,12 +112,13 @@ If `--offline` fails because a crate is missing, re-run `cargo fetch` on the con
 
 ## Docker without Docker Hub
 
-The [Dockerfile](../docker/Dockerfile) uses `rust:1.84.0` from Docker Hub. Options:
+The [Dockerfile](../docker/Dockerfile) uses `rust:1.84.0` and `debian:bookworm-slim` from Docker Hub. Options:
 
 1. **Load a saved image** (prepare on a machine with Docker Hub access):
 
    ```bash
    docker pull rust:1.84.0
+   docker pull debian:bookworm-slim
    docker build -f docker/Dockerfile -t himito:latest .
    docker save himito:latest | gzip > himito-docker.tar.gz
    ```
@@ -129,7 +130,7 @@ The [Dockerfile](../docker/Dockerfile) uses `rust:1.84.0` from Docker Hub. Optio
    docker run --rm himito:latest Himito --help
    ```
 
-2. **Use a regional mirror** of Docker Hub (e.g. Aliyun, DaoCloud) and retag `rust:1.84.0` before building.
+2. **Use a regional mirror** of Docker Hub (e.g. Aliyun, DaoCloud) and retag `rust:1.84.0` and `debian:bookworm-slim` before building.
 
 ## Optional: `msbwt2` (short-read graph correction)
 

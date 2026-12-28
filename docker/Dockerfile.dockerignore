@@ -1,0 +1,5 @@
+# Only what docker/Dockerfile copies; keeps BAMs, target/ and results out of the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!src

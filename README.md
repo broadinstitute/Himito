@@ -107,7 +107,8 @@ ONT and PacBio use graph ALT counts, depth and read genotypes for calling,
 permutation filtering and `<output>.raw_matrix.csv`. The BAM supplies strand
 information and a targeted recheck of strand-flagged indels. After permutation
 filtering, Himito re-genotypes retained sites and any linkage candidates
-from the BAM. It rechecks linkage before writing `<output>.matrix.csv`.
+from the BAM. It rechecks linkage before writing `<output>.matrix.csv` (PASS records)
+and `<output>.evidence_matrix.csv` (every record).
 Linkage rescue is off by default for PacBio and ONT. Add `--linkage-rescue`
 to `quick-start` or use `call --bam reads.bam --linkage-rescue` to enable it.
 The VCF INFO flag `LINKAGE_RESCUED` marks SNVs added or promoted to PASS by
@@ -163,6 +164,8 @@ The imputed read–variant matrix `<prefix>.cleaned_matrix_all_variants.csv` con
                                  --min-hf 0.01 \
                                  --max-hf 0.95
 ```
+
+For `--collapse-hp` or several samples, pass `<prefix>.evidence_matrix.csv` instead, with the VCF.
 
 Outputs include the mutation tree, the read-level Newick tree, and `<output_prefix>.cleaned_haplotype_map.tsv`. This map replaces the separate molecule summary. Each row gives `haplotype_id`, `n_mutations`, `n_reads`, comma-separated supporting read names (`read_name`), and comma-separated `variants` in matrix order. An ancestral haplotype has an empty variant list. A synthetic `Hroot` has zero reads. `<output_prefix>.raw_variant_cooccurrence.tsv` uses pre-imputation genotypes for reads callable at both sites. `<output_prefix>.variant_cooccurrence.tsv` uses imputed genotypes for the same variant pairs. `--debug` also writes `<output_prefix>.raw_haplotype_map.tsv`.
 

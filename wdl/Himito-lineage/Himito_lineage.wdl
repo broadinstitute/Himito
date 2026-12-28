@@ -12,6 +12,9 @@ workflow Himito_lineage_eval {
         Float min_hf
         Float max_hf
         String chromo
+        Boolean flag_second_haplotype = true
+        # Also run lineage on each foreign haplotype (default: the sample's own haplotype only).
+        Boolean lineage_foreign_haplotypes = false
         String? extra_args_quickstart
         String? extra_args_lineage
     }
@@ -36,6 +39,7 @@ workflow Himito_lineage_eval {
             sample_id = sample_id,
             chromo = chromo,
             data_type = "pacbio",
+            flag_second_haplotype = flag_second_haplotype,
             extra_args = extra_args_quickstart
 
     }
@@ -44,10 +48,25 @@ workflow Himito_lineage_eval {
         input:
             shared_vcf = PacbioCall.vcf,
             pacbio_matrix = PacbioCall.read_var_mat,
+            evidence_matrix = PacbioCall.evidence_matrix,
             prefix = prefix,
             min_hf = min_hf,
             max_hf = max_hf,
             extra_args = extra_args_lineage
+    }
+
+    if (lineage_foreign_haplotypes) {
+        scatter (i in range(length(PacbioCall.foreign_vcfs))) {
+            call Himito_lineage as ForeignLineage {
+                input:
+                    shared_vcf = PacbioCall.foreign_vcfs[i],
+                    pacbio_matrix = PacbioCall.foreign_matrices[i],
+                    prefix = "~{prefix}.hap~{i + 2}",
+                    min_hf = min_hf,
+                    max_hf = max_hf,
+                    extra_args = extra_args_lineage
+            }
+        }
     }
 
     output {
@@ -59,6 +78,13 @@ workflow Himito_lineage_eval {
         File read_methyl_mat = PacbioCall.read_methyl_mat
         File numts_bam = PacbioCall.numts_bam
         File vcf = PacbioCall.vcf
+        File evidence_matrix = PacbioCall.evidence_matrix
+        File? read_assignment = PacbioCall.read_assignment
+        Array[File] foreign_vcfs = PacbioCall.foreign_vcfs
+        Array[File] foreign_matrices = PacbioCall.foreign_matrices
+        Array[File]? foreign_mutation_tree = ForeignLineage.pb_mutation_tree
+        Array[File]? foreign_var_cooccurrence = ForeignLineage.pb_var_cooccurrence
+        Array[File]? foreign_read_var_mat = ForeignLineage.pb_read_var_mat
 
         File pb_mutation_tree = HimitoLineage.pb_mutation_tree
         File pb_read_lineage = HimitoLineage.pb_read_lineage
@@ -175,6 +201,7 @@ task Himito_quickstart {
         String sample_id
         String data_type
         String chromo = "chrM"
+        Boolean flag_second_haplotype = false
         String extra_args = ""
 
         RuntimeAttr? runtime_attr_override
@@ -190,6 +217,7 @@ task Himito_quickstart {
                                                   -s ~{sample_id} \
                                                   -d ~{data_type} \
                                                   --maximal-mt-depth ~{maximal_depth} \
+                                                  ~{true="--flag-second-haplotype" false="" flag_second_haplotype} \
                                                   ~{extra_args}
 
     >>>  
@@ -198,8 +226,17 @@ task Himito_quickstart {
         File graph = "~{prefix}.methyl.gfa"
         File methyl_bed = "~{prefix}.bed"
         File asm = "~{prefix}.fasta"
+        # PASS records of the VCF x the sample's own reads.
         File read_var_mat = "~{prefix}.matrix.csv"
+        # Every record of the VCF x the sample's own reads; only for lineage --collapse-hp and joint trees.
+        File evidence_matrix = "~{prefix}.evidence_matrix.csv"
+        # With --flag-second-haplotype: the haplotype of every read (1 = the sample's own).
+        File? read_assignment = "~{prefix}.read_assignment.tsv"
+        # One pair per foreign haplotype (hap2, hap3, ...); empty when none was found.
+        Array[File] foreign_vcfs = glob("~{prefix}.hap*.vcf")
+        Array[File] foreign_matrices = glob("~{prefix}.hap*.matrix.csv")
         File read_methyl_mat = "~{prefix}.methylation_per_read.csv" 
+        File mt_bam = "~{prefix}.mt.bam"
         File numts_bam = "~{prefix}.numts.bam"
         File vcf = "~{prefix}.vcf"
     }
@@ -211,7 +248,7 @@ task Himito_quickstart {
         boot_disk_gb:       10,
         preemptible_tries:  2,
         max_retries:        1,
-        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/himito:dev"
+        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/himito:7002086"
     }
     RuntimeAttr runtime_attr = select_first([runtime_attr_override, default_attr])
     runtime {
@@ -287,6 +324,8 @@ task Himito_lineage {
     input {
         File shared_vcf
         File pacbio_matrix
+        # Used instead of pacbio_matrix when collapse_hp is true.
+        File? evidence_matrix
         String prefix
         Float min_hf
         Float max_hf
@@ -299,7 +338,7 @@ task Himito_lineage {
 
     command <<<
         set -euxo pipefail
-        /Himito/target/release/Himito lineage -m ~{pacbio_matrix} \
+        /Himito/target/release/Himito lineage -m ~{if collapse_hp then select_first([evidence_matrix, pacbio_matrix]) else pacbio_matrix} \
                                               -v ~{shared_vcf} \
                                               --min-hf ~{min_hf} \
                                               --max-hf ~{max_hf} \
@@ -328,7 +367,7 @@ task Himito_lineage {
         boot_disk_gb:       10,
         preemptible_tries:  2,
         max_retries:        1,
-        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/himito:dev"
+        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/himito:7002086"
     }
 
     RuntimeAttr runtime_attr = select_first([runtime_attr_override, default_attr])

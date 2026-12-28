@@ -129,6 +129,7 @@ Expected outputs include:
 
 - `${SAMPLE}.vcf`
 - `${SAMPLE}.matrix.csv`
+- `${SAMPLE}.evidence_matrix.csv`
 - `${SAMPLE}.raw_matrix.csv`
 
 For ONT reads, change `-d pacbio` to your `-d ont-r9` or `-d ont-r10` used in your dataset setup.
@@ -165,6 +166,7 @@ Expected output:
     ${SAMPLE}.fasta
     ${SAMPLE}.vcf
     ${SAMPLE}.matrix.csv
+    ${SAMPLE}.evidence_matrix.csv
     ${SAMPLE}.raw_matrix.csv
     ${SAMPLE}.bed
     ${SAMPLE}.methylation_per_read.csv

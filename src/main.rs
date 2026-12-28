@@ -152,11 +152,11 @@ enum Commands {
         #[clap(long, value_parser, hide = true)]
         indel_linked_min_hf: Option<f64>,
 
-        /// detect reads of a second mtDNA haplotype (contamination or mixture) and label their variants FILTER Second_haplotype; they are left out of the read x variant matrix
+        /// detect reads that are not the sample's own mtDNA (contamination or mixture) and call each haplotype on its own reads; foreign haplotypes are written to <out>.hapN.vcf and <out>.hapN.matrix.csv
         #[clap(long, action)]
         flag_second_haplotype: bool,
 
-        /// with --flag-second-haplotype: keep those reads and variants in the read x variant matrix
+        /// with --flag-second-haplotype: report only; keep every read and label the foreign variants FILTER Second_haplotype
         #[clap(long, action, requires = "flag_second_haplotype")]
         report_second_haplotype: bool,
     },
@@ -373,11 +373,11 @@ enum Commands {
         #[clap(long, value_parser, hide = true)]
         indel_linked_min_hf: Option<f64>,
 
-        /// detect reads of a second mtDNA haplotype (contamination or mixture) and label their variants FILTER Second_haplotype; they are left out of the read x variant matrix
+        /// detect reads that are not the sample's own mtDNA (contamination or mixture) and call each haplotype on its own reads; foreign haplotypes are written to <out>.hapN.vcf and <out>.hapN.matrix.csv
         #[clap(long, action)]
         flag_second_haplotype: bool,
 
-        /// with --flag-second-haplotype: keep those reads and variants in the read x variant matrix
+        /// with --flag-second-haplotype: report only; keep every read and label the foreign variants FILTER Second_haplotype
         #[clap(long, action, requires = "flag_second_haplotype")]
         report_second_haplotype: bool,
     },

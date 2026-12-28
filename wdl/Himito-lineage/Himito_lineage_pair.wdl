@@ -133,6 +133,8 @@ workflow Himito_lineage_eval {
                 ont_datatype = ont_datatype,
                 pacbio_matrix = PacbioCall.read_var_mat,
                 ont_matrix = OntCall.read_var_mat,
+                pacbio_evidence_matrix = PacbioCall.evidence_matrix,
+                ont_evidence_matrix = OntCall.evidence_matrix,
                 prefix = depth_prefix,
                 min_hf = min_hf,
                 max_hf = max_hf,
@@ -325,6 +327,7 @@ task Himito_quickstart {
         File methyl_bed = "~{prefix}.bed"
         File asm = "~{prefix}.fasta"
         File read_var_mat = "~{prefix}.matrix.csv"
+        File evidence_matrix = "~{prefix}.evidence_matrix.csv"
         File read_methyl_mat = "~{prefix}.methylation_per_read.csv" 
         File numts_bam = "~{prefix}.numts.bam"
         File vcf = "~{prefix}.vcf"
@@ -417,6 +420,9 @@ task Himito_lineage {
         File ont_vcf
         File pacbio_matrix
         File ont_matrix
+        # Used instead of the matrices above when collapse_hp is true.
+        File? pacbio_evidence_matrix
+        File? ont_evidence_matrix
         String pacbio_datatype
         String ont_datatype
         String prefix
@@ -431,7 +437,7 @@ task Himito_lineage {
 
     command <<<
         set -euxo pipefail
-        /Himito/target/release/Himito lineage -m "~{pacbio_matrix}" \
+        /Himito/target/release/Himito lineage -m "~{if collapse_hp then select_first([pacbio_evidence_matrix, pacbio_matrix]) else pacbio_matrix}" \
                                               -v "~{pacbio_vcf}" \
                                               --min-hf ~{min_hf} \
                                               --max-hf ~{max_hf} \
@@ -440,7 +446,7 @@ task Himito_lineage {
                                               ~{true="--include-non-snvs --collapse-hp" false="" collapse_hp} \
                                               ~{extra_args}
 
-        /Himito/target/release/Himito lineage -m "~{ont_matrix}" \
+        /Himito/target/release/Himito lineage -m "~{if collapse_hp then select_first([ont_evidence_matrix, ont_matrix]) else ont_matrix}" \
                                         -v "~{ont_vcf}" \
                                         --min-hf ~{min_hf} \
                                         --max-hf ~{max_hf} \

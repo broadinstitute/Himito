@@ -143,9 +143,11 @@ Optional:
   supplies strand information, a recheck of strand-flagged indels, optional linkage rescue
   and final read genotypes. `--input-bam` is an alias. Without a BAM, both matrices
   use graph genotypes.
-- `--linkage-rescue` enables low-frequency SNV rescue in `call` and `quick-start`.
-  Rescue is off by default for PacBio and ONT. The `call` command requires
-  `--bam` when rescue is enabled. Himito rechecks each pair using molecules
+- Linkage rescue of low-frequency SNVs runs in `call` and `quick-start`. It is on by
+  default for the ONT data types and off for PacBio. `--linkage-rescue` turns it on
+  for PacBio and `--no-linkage-rescue` turns it off for ONT. `call` rescues only
+  with `--bam`. Rescue also recovers the linked alleles of a contaminating
+  haplotype; see `--flag-second-haplotype`. Himito rechecks each pair using molecules
   with callable genotypes at both sites. The VCF INFO flag `LINKAGE_RESCUED`
   marks newly added SNVs and filtered graph SNVs promoted to PASS. Both carry
   `LINK` with the partner allele and log10 hypergeometric p-value. SNVs that

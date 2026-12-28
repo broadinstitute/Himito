@@ -86,7 +86,10 @@ Options:
           keep the graph's indel spellings instead of left-aligning them
 
       --linkage-rescue
-          enable read-linkage rescue of low-frequency SNVs (PacBio and ONT, default off)
+          enable read-linkage rescue of low-frequency SNVs (ONT: on by default; PacBio: off)
+
+      --no-linkage-rescue
+          turn off read-linkage rescue of low-frequency SNVs (ONT default)
 
       --denoise-keep-vaf <DENOISE_KEEP_VAF>
           keep threshold of the denoise site model (ont-denoised only)

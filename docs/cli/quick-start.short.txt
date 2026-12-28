@@ -22,7 +22,9 @@ Options:
       --snv-min-base-quality <SNV_MIN_BASE_QUALITY>
           Minimum BAM base quality for SNV frequencies (ont-denoised: 20, others: 0; 0 uses graph counts)
       --linkage-rescue
-          enable read-linkage rescue of low-frequency SNVs (PacBio and ONT, default off)
+          enable read-linkage rescue of low-frequency SNVs (ONT: on by default; PacBio: off)
+      --no-linkage-rescue
+          turn off read-linkage rescue of low-frequency SNVs (ONT default)
       --flag-second-haplotype
           detect reads that are not the sample's own mtDNA (contamination or mixture) and call each haplotype on its own reads; foreign haplotypes are written to <out>.hapN.vcf and <out>.hapN.matrix.csv
       --report-second-haplotype

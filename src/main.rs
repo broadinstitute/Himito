@@ -136,12 +136,12 @@ enum Commands {
         #[clap(long = "no-left-align", action, hide_short_help = true)]
         no_left_align: bool,
 
-        /// enable read-linkage rescue of low-frequency SNVs (PacBio and ONT, default off)
+        /// enable read-linkage rescue of low-frequency SNVs (ONT: on by default; PacBio: off)
         #[clap(long, action)]
         linkage_rescue: bool,
 
-        // Accept explicit opt-outs from older workflows.
-        #[clap(long, hide = true, conflicts_with = "linkage_rescue")]
+        /// turn off read-linkage rescue of low-frequency SNVs (ONT default)
+        #[clap(long, action, conflicts_with = "linkage_rescue")]
         no_linkage_rescue: bool,
 
         /// keep threshold of the denoise site model (ont-denoised only)
@@ -361,12 +361,12 @@ enum Commands {
         #[clap(long = "no-left-align", action, hide_short_help = true)]
         no_left_align: bool,
 
-        /// enable read-linkage rescue of low-frequency SNVs (PacBio and ONT, default off)
+        /// enable read-linkage rescue of low-frequency SNVs (ONT: on by default with --bam; PacBio: off)
         #[clap(long, action, requires = "bam")]
         linkage_rescue: bool,
 
-        // Accept explicit opt-outs from older workflows.
-        #[clap(long, hide = true, conflicts_with = "linkage_rescue")]
+        /// turn off read-linkage rescue of low-frequency SNVs (ONT default)
+        #[clap(long, action, conflicts_with = "linkage_rescue")]
         no_linkage_rescue: bool,
 
         /// PacBio opt-in: admit out-of-tract small indels with HF ≥ this (still < indel_false_threshold)
@@ -646,13 +646,14 @@ fn main() {
             permutation_rounds,
             no_left_align,
             linkage_rescue,
-            no_linkage_rescue: _,
+            no_linkage_rescue,
             denoise_keep_vaf,
             indel_linked_min_hf,
             flag_second_haplotype,
             report_second_haplotype,
         } => {
             let left_align = !no_left_align;
+            let linkage_rescue = call::resolve_linkage_rescue(&data_type, linkage_rescue, no_linkage_rescue);
             let (p_value_threshold, frequency_threshold, permutation_frequency_threshold) =
                 call::resolve_thresholds(&data_type, p_value_threshold, heteroplasmic_frequency_threshold, permutation_frequency_threshold);
             let indel_false_threshold = call::resolve_indel_false_threshold(&data_type, indel_false_threshold);
@@ -806,7 +807,7 @@ fn main() {
             permutation_rounds,
             no_left_align,
             linkage_rescue,
-            no_linkage_rescue: _,
+            no_linkage_rescue,
             indel_linked_min_hf,
             flag_second_haplotype,
             report_second_haplotype,
@@ -816,6 +817,7 @@ fn main() {
                 std::process::exit(2);
             }
             let left_align = !no_left_align;
+            let linkage_rescue = call::resolve_linkage_rescue(&data_type, linkage_rescue, no_linkage_rescue);
             let (p_value_threshold, frequency_threshold, permutation_frequency_threshold) =
                 call::resolve_thresholds(&data_type, p_value_threshold, frequency_threshold, permutation_frequency_threshold);
             let indel_false_threshold = call::resolve_indel_false_threshold(&data_type, indel_false_threshold);
@@ -1008,8 +1010,8 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
-    fn linkage_rescue_is_opt_in() {
-        for platform in ["pacbio", "ont-r10"] {
+    fn linkage_rescue_defaults_on_for_ont_only() {
+        for (platform, default) in [("pacbio", false), ("ont-r9", true), ("ont-r10", true), ("ont-denoised", true)] {
             for mut args in [
                 vec!["Himito", "call", "--graphfile", "a.gfa", "--reference-fasta", "r.fa",
                      "--sample-id", "s", "--output-file", "o.vcf", "-d", platform],
@@ -1017,23 +1019,25 @@ mod tests {
                      "--sample-id", "s", "--output-prefix", "o", "-d", platform],
             ] {
                 let enabled = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
-                    Commands::Call { linkage_rescue, .. } | Commands::QuickStart { linkage_rescue, .. } => linkage_rescue,
+                    Commands::Call { data_type, linkage_rescue, no_linkage_rescue, .. }
+                    | Commands::QuickStart { data_type, linkage_rescue, no_linkage_rescue, .. } =>
+                        call::resolve_linkage_rescue(&data_type, linkage_rescue, no_linkage_rescue),
                     _ => unreachable!(),
                 };
                 if args[1] == "call" {
-                    assert!(!enabled(&args));
+                    // The explicit opt-in needs a BAM to rescue from.
                     args.push("--linkage-rescue");
                     assert!(Cli::try_parse_from(&args).is_err());
                     args.pop();
                     args.extend(["--bam", "a.bam"]);
                 }
-                assert!(!enabled(&args));
+                assert_eq!(enabled(&args), default, "{platform}");
                 args.push("--no-linkage-rescue");
-                assert!(!enabled(&args));
+                assert!(!enabled(&args), "{platform}");
                 args.push("--linkage-rescue");
                 assert!(Cli::try_parse_from(&args).is_err());
                 args.remove(args.len() - 2);
-                assert!(enabled(&args));
+                assert!(enabled(&args), "{platform}");
             }
         }
     }

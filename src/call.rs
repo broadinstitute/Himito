@@ -1138,6 +1138,11 @@ fn is_ont(data_type: &str) -> bool {
     matches!(data_type, "ont-r9" | "ont-r10" | "ont-denoised")
 }
 
+/// Linkage rescue runs by default on ONT; PacBio needs `--linkage-rescue`. `--no-linkage-rescue` always wins.
+pub fn resolve_linkage_rescue(data_type: &str, enable: bool, disable: bool) -> bool {
+    !disable && (enable || is_ont(data_type))
+}
+
 /// Reference window `[left, right)` of a site span `[start, end)`: widened by `GENOTYPE_FLANK`, pushed out of
 /// any homopolymer it ends in, then padded by 2. ONT final genotyping can
 /// use a truncated flank at the ends of the linear BAM reference.

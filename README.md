@@ -109,8 +109,11 @@ information and a targeted recheck of strand-flagged indels. After permutation
 filtering, Himito re-genotypes retained sites and any linkage candidates
 from the BAM. It rechecks linkage before writing `<output>.matrix.csv` (PASS records)
 and `<output>.evidence_matrix.csv` (every record).
-Linkage rescue is off by default for PacBio and ONT. Add `--linkage-rescue`
-to `quick-start` or use `call --bam reads.bam --linkage-rescue` to enable it.
+Linkage rescue of low-frequency SNVs is on by default for the ONT data types
+(`call` needs `--bam` for it) and off for PacBio. `--linkage-rescue` turns it on
+for PacBio and `--no-linkage-rescue` turns it off for ONT. If a sample may be
+contaminated, rescue also recovers the contaminant's alleles; add
+`--flag-second-haplotype` or `--no-linkage-rescue` in that case.
 The VCF INFO flag `LINKAGE_RESCUED` marks SNVs added or promoted to PASS by
 rescue. `LINK` records the partner allele and log10 p-value.
 Ambiguous BAM genotypes are missing. VCF counts can therefore differ

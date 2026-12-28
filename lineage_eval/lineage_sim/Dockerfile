@@ -4,6 +4,8 @@
 #     --load -t himito-lineage-sim:linux-amd64 \
 #     -f lineage_eval/lineage_sim/Dockerfile .
 # Default HIMITO_SOURCE=workspace compiles Cargo.lock and src from this checkout.
+# On an Apple Silicon Mac the workspace mode fails (rustc crashes under QEMU): build
+# docker/Dockerfile first and pass that image with HIMITO_SOURCE=prebuilt.
 # Optional modes: --build-arg HIMITO_SOURCE=prebuilt --build-arg HIMITO_IMAGE=...
 # or --build-arg HIMITO_SOURCE=from-source --build-arg HIMITO_REF=...
 
@@ -20,7 +22,6 @@ WORKDIR /Himito
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --locked
-COPY test_data/rCRS.fasta ./test_data/rCRS.fasta
 
 # Optional remote-source and prebuilt modes remain available explicitly.
 FROM rust:1.90.0-bookworm AS himito-from-source
@@ -59,9 +60,10 @@ RUN git clone --depth 1 https://github.com/yukiteruono/pbsim3.git /tmp/pbsim3_sr
     && cp /tmp/pbsim3_src/data/*.model /opt/lineage_sim/pbsim3_models/ \
     && rm -rf /tmp/pbsim3_src
 
-# Binary and reference from the selected workspace/remote/prebuilt stage.
+# Binary from the selected workspace/remote/prebuilt stage; reference from the build context,
+# so a prebuilt Himito image does not need to carry it.
 COPY --from=himito-build /Himito/target/release/Himito /Himito/target/release/Himito
-COPY --from=himito-build /Himito/test_data/rCRS.fasta /opt/lineage_sim/rCRS.fasta
+COPY test_data/rCRS.fasta /opt/lineage_sim/rCRS.fasta
 
 # The lineage_sim scripts (build context = repository root).
 COPY lineage_eval/lineage_sim/*.sh lineage_eval/lineage_sim/*.py /opt/lineage_sim/

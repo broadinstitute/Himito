@@ -1,0 +1,10 @@
+# Only what lineage_eval/lineage_sim/Dockerfile copies (build context = repository root);
+# keeps BAMs, target/ and results out of the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!test_data/rCRS.fasta
+!lineage_eval/lineage_sim/environment.yml
+!lineage_eval/lineage_sim/*.sh
+!lineage_eval/lineage_sim/*.py

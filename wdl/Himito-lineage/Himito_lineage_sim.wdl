@@ -25,7 +25,7 @@ workflow HimitoLineageSim {
         Float internal_keep = 0.20
         
 
-        String docker = "us.gcr.io/broad-dsp-lrma/hangsuunc/himito-lineage-sim:3baae30"
+        String docker = "us.gcr.io/broad-dsp-lrma/hangsuunc/himito-lineage-sim:d76cf4a"
         RuntimeAttr? runtime_attr_override
     }
 

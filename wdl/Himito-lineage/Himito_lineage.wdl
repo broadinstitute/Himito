@@ -248,7 +248,7 @@ task Himito_quickstart {
         boot_disk_gb:       10,
         preemptible_tries:  2,
         max_retries:        1,
-        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/himito:7002086"
+        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/himito:d76cf4a"
     }
     RuntimeAttr runtime_attr = select_first([runtime_attr_override, default_attr])
     runtime {
@@ -367,7 +367,7 @@ task Himito_lineage {
         boot_disk_gb:       10,
         preemptible_tries:  2,
         max_retries:        1,
-        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/himito:7002086"
+        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/himito:d76cf4a"
     }
 
     RuntimeAttr runtime_attr = select_first([runtime_attr_override, default_attr])

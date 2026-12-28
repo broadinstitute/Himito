@@ -49,7 +49,7 @@ workflow Himito_cohort_tree_markers {
         Int min_carriers = 10
         Int carrier_dosage = 1
 
-        String himito_docker = "us.gcr.io/broad-dsp-lrma/hangsuunc/himito-lineage-sim:3baae30"
+        String himito_docker = "us.gcr.io/broad-dsp-lrma/hangsuunc/himito-lineage-sim:d76cf4a"
         String iqtree_docker = "us.gcr.io/broad-dsp-lrma/hangsuunc/kalign_iqtree:v1"
     }
 

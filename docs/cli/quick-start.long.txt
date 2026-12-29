@@ -68,6 +68,9 @@ Options:
           
           [default: 0.05]
 
+      --snv-min-base-quality <SNV_MIN_BASE_QUALITY>
+          Minimum BAM base quality for SNV frequencies (ont-denoised: 20, others: 0; 0 uses graph counts)
+
       --indel-false-threshold <INDEL_FALSE_THRESHOLD>
           indels below this HF are flagged Potential_Artifact (preset by data type)
 
@@ -82,13 +85,22 @@ Options:
       --no-left-align
           keep the graph's indel spellings instead of left-aligning them
 
+      --linkage-rescue
+          enable read-linkage rescue of low-frequency SNVs (ONT: on by default; PacBio: off)
+
       --no-linkage-rescue
-          turn off read-linkage rescue of low-frequency SNVs (ONT only)
+          turn off read-linkage rescue of low-frequency SNVs (ONT default)
 
       --denoise-keep-vaf <DENOISE_KEEP_VAF>
           keep threshold of the denoise site model (ont-denoised only)
           
           [default: 0.03]
+
+      --flag-second-haplotype
+          detect reads that are not the sample's own mtDNA (contamination or mixture) and call each haplotype on its own reads; foreign haplotypes are written to <out>.hapN.vcf and <out>.hapN.matrix.csv
+
+      --report-second-haplotype
+          with --flag-second-haplotype: report only; keep every read and label the foreign variants FILTER Second_haplotype
 
   -h, --help
           Print help (see a summary with '-h')

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use anyhow::{bail,Context, Result};
 use rust_htslib::bcf::{Read, Reader}; // Read trait must be in scope for .records()
 use std::io::{BufWriter, Write};
@@ -7,6 +7,8 @@ use log::{info, warn};
 
 /// Minimal reads a variant must be present in / absent from to be informative.
 const MIN_PRESENCE: usize = 2;
+/// Alleles at or above this frequency are sample-wide annotations, not tree mutations.
+const HOMOPLASMY_HF: f64 = 0.95;
 const MIN_ABSENCE: usize = 1;
 /// Minimal reads backing a reported haplotype.
 const MIN_READS: usize = 3;
@@ -359,15 +361,21 @@ pub struct RawMatrix {
     pub data: Vec<Vec<Option<u8>>>,
 }
 
-/// Parse a Himito VCF file and return a map from variant ID to HF value.
-pub fn parse_vcf(vcf_path: &str, min_hf: f64, max_hf: f64) -> Result<HfMap> {
+/// Read the first valid HF for each PASS allele and the reference name from the header.
+fn parse_vcf(vcf_path: &str) -> Result<(HfMap, Option<String>)> {
     let mut reader = Reader::from_path(vcf_path)
         .with_context(|| format!("Cannot read VCF: {vcf_path}"))?;
+    use rust_htslib::bcf::header::HeaderRecord;
+    let headers = reader.header().header_records();
+    let reference_name = headers.iter().find_map(|record| match record {
+        HeaderRecord::Generic { key, value } if key == "reference" => Some(value.clone()),
+        _ => None,
+    });
     // `call` writes this only when indels were left-aligned.
-    let left_aligned = reader.header().header_records().iter().any(|rec| {
+    let left_aligned = headers.iter().any(|rec| {
         matches!(
             rec,
-            rust_htslib::bcf::header::HeaderRecord::Generic { key, .. }
+            HeaderRecord::Generic { key, .. }
                 if key == "HimitoNormalization"
         )
     });
@@ -413,38 +421,75 @@ pub fn parse_vcf(vcf_path: &str, min_hf: f64, max_hf: f64) -> Result<HfMap> {
                 .and_then(|d| d.get(0).and_then(|s| s.get(alt_idx).or_else(|| s.first())));
             let Some(&hf_val) = hf_val else { continue };
             let hf = hf_val as f64;
-            if hf >= min_hf && hf < max_hf {
+            if (0.0..=1.0).contains(&hf) {
                 let vid = format!("m.{pos}{ref_allele}>{alt_allele}");
                 // The first record wins on a duplicated variant id.
                 map.entry(vid).or_insert(hf);
             }
         }
     }
-    Ok(map)
+    Ok((map, reference_name))
 }
 
 /// How a variant's heteroplasmic frequency is judged during matrix filtering.
 pub enum HfFilter {
-    /// Keep the variants in the (already HF-filtered) VCF map; tract-allele rows, which no VCF lists,
-    /// are judged on their matrix frequency against `[min, max)`.
+    /// Use PASS VCF frequencies, except for collapsed tract alleles, which use their matrix frequency.
     FromVcf { map: HfMap, min: f64, max: f64 },
     /// Keep variants whose matrix frequency lies in `[min, max)`.
     FromMatrix { min: f64, max: f64 },
 }
 
 impl HfFilter {
+    fn admits_export(&self, name: &str) -> bool {
+        match self {
+            Self::FromVcf { map, .. } => map.contains_key(name),
+            Self::FromMatrix { .. } => parse_variant_name(name).is_some(),
+        }
+    }
+
     fn keeps(&self, vid: &str, freq: f64, tracts: &[crate::tracts::Tract]) -> bool {
         match self {
             HfFilter::FromVcf { map, min, max } => {
+                if map.get(vid).is_some_and(|&h| h >= f64::from(HOMOPLASMY_HF as f32)) {
+                    return false;
+                }
                 if crate::tracts::is_tract_allele(vid, tracts) {
-                    freq >= *min && freq < *max
+                    freq >= *min && freq < max.min(HOMOPLASMY_HF)
                 } else {
-                    map.contains_key(vid)
+                    // VCF HF is stored as f32: compare at that precision so 0.95
+                    // is consistently excluded from search and included in the fixed set.
+                    map.get(vid).is_some_and(|&h| {
+                        let h = h as f32;
+                        h >= *min as f32 && h < max.min(HOMOPLASMY_HF) as f32
+                    })
                 }
             }
-            HfFilter::FromMatrix { min, max } => freq >= *min && freq < *max,
+            HfFilter::FromMatrix { min, max } => freq >= *min && freq < max.min(HOMOPLASMY_HF),
         }
     }
+    /// Whether the frequency this filter judges `vid` by reaches the tree ceiling (`--max-hf`, at most 0.95).
+    fn above_ceiling(&self, vid: &str, freq: f64, tracts: &[crate::tracts::Tract]) -> bool {
+        match self {
+            HfFilter::FromVcf { map, max, .. } if !crate::tracts::is_tract_allele(vid, tracts) => {
+                map.get(vid).is_some_and(|&h| h as f32 >= max.min(HOMOPLASMY_HF) as f32)
+            }
+            HfFilter::FromVcf { max, .. } | HfFilter::FromMatrix { max, .. } => freq >= max.min(HOMOPLASMY_HF),
+        }
+    }
+    fn homoplasmic_variants(&self, raw: &RawMatrix) -> BTreeSet<String> {
+        match self {
+            Self::FromVcf { map, .. } => map.iter()
+                .filter(|(name, hf)| **hf >= f64::from(HOMOPLASMY_HF as f32) && parse_variant_name(name).is_some())
+                .map(|(name, _)| name.clone()).collect(),
+            Self::FromMatrix { .. } => raw.variants.iter().zip(&raw.data)
+                .filter(|(_, row)| {
+                    let (present, _, hf) = row_hf(row);
+                    present >= MIN_PRESENCE && hf >= HOMOPLASMY_HF
+                })
+                .map(|(name, _)| name.clone()).collect(),
+        }
+    }
+
 }
 
 /// Alt and ref call counts of one matrix row, and the alt fraction over *covered* reads (0 if none).
@@ -461,36 +506,49 @@ pub fn read_raw_matrix<R: std::io::Read>(reader: R) -> Result<RawMatrix> {
     let mut rdr = csv::Reader::from_reader(reader);
     let headers = rdr.headers()?.clone();
     let reads: Vec<String> = headers.iter().skip(1).map(String::from).collect();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(dup) = reads.iter().find(|r| !seen.insert(r.as_str())) {
+        bail!("Matrix CSV lists read '{dup}' more than once");
+    }
 
     let mut variants: Vec<String> = Vec::new();
     let mut data: Vec<Vec<Option<u8>>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
 
     for result in rdr.records() {
         let rec = result?;
-        variants.push(rec[0].to_string());
-        data.push(
-            rec.iter()
-                .skip(1)
-                .map(|v| {
-                    if v.is_empty() {
-                        None
-                    } else {
-                        v.parse::<u32>().ok().map(|n| u8::from(n >= 1))
-                    }
-                })
-                .collect(),
-        );
+        let name = rec[0].to_string();
+        if !seen.insert(name.clone()) {
+            bail!("Matrix CSV lists variant '{name}' more than once");
+        }
+        // A cell is empty (uncovered) or a non-negative integer count; anything else is a malformed matrix.
+        let row = rec
+            .iter()
+            .skip(1)
+            .zip(&reads)
+            .map(|(v, read)| match v {
+                "" => Ok(None),
+                v => v.parse::<u32>().map(|n| Some(u8::from(n >= 1))).map_err(|_| {
+                    anyhow::anyhow!("Matrix CSV cell '{v}' (variant {name}, read {read}) is neither empty nor a non-negative integer")
+                }),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        variants.push(name);
+        data.push(row);
     }
 
     Ok(RawMatrix { variants, reads, data })
 }
 
 /// Apply the prevalence and heteroplasmy filters to a [`RawMatrix`]; `tracts` names the collapsed tract-allele rows.
-pub fn filter_matrix(raw: &RawMatrix, hf: &HfFilter, tracts: &[crate::tracts::Tract]) -> BinaryMatrix {
+pub fn filter_matrix(raw: &RawMatrix, hf: &HfFilter, tracts: &[crate::tracts::Tract], include_non_snvs: bool) -> BinaryMatrix {
     let mut variants: Vec<String> = Vec::new();
     let mut data: Vec<Vec<Option<u8>>> = Vec::new();
 
     for (vid, row) in raw.variants.iter().zip(raw.data.iter()) {
+        if !include_non_snvs && !is_snv(vid) {
+            continue;
+        }
         let (present, absent, freq) = row_hf(row);
         if present < MIN_PRESENCE || absent < MIN_ABSENCE || !hf.keeps(vid, freq, tracts) {
             continue;
@@ -500,6 +558,15 @@ pub fn filter_matrix(raw: &RawMatrix, hf: &HfFilter, tracts: &[crate::tracts::Tr
     }
 
     BinaryMatrix { variants, reads: raw.reads.clone(), data }
+}
+
+/// Whether this variant is a single-base A/C/G/T substitution.
+fn is_snv(name: &str) -> bool {
+    parse_variant_name(name).is_some_and(|(_, r, a)| {
+        r.len() == 1 && a.len() == 1
+            && r.bytes().chain(a.bytes()).all(|b| b"ACGT".contains(&b.to_ascii_uppercase()))
+            && !r.eq_ignore_ascii_case(a)
+    })
 }
 
 /// Collapse every known homopolymer tract in `raw` into sequence-level alleles.
@@ -735,25 +802,19 @@ fn apply_tract_ops(ref_seq: &str, ops: &[&TractOp]) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Near-fixed variants (not in `kept`) dropped by the HF ceiling, not for lack of support.
-pub fn collect_fixed_homoplasmies(raw: &RawMatrix, max_hf: f64, kept: &[String]) -> Vec<String> {
-    let kept: std::collections::HashSet<&String> = kept.iter().collect();
-    raw.variants
-        .iter()
-        .zip(raw.data.iter())
-        .filter(|(vid, row)| {
-            let (present, _, freq) = row_hf(row);
-            !kept.contains(vid) && present >= MIN_PRESENCE && freq >= max_hf
-        })
-        .map(|(vid, _)| vid.clone())
-        .collect()
-}
-
-
 /// Collapse reads with identical binary profiles into unique haplotypes backed by at least `MIN_READS` reads.
 /// Haplotypes are sorted by ascending mutation count (number of 1-bits), then lexicographically by
 /// profile, so that the all-zero haplotype (if present) is always `H0000`.
 pub fn deduplicate(matrix: &BinaryMatrix) -> HaplotypeMatrix {
+    deduplicate_with_min_reads(matrix, MIN_READS)
+}
+
+/// Every cleaned read contributes to one haplotype, including singleton profiles.
+pub fn deduplicate_all(matrix: &BinaryMatrix) -> HaplotypeMatrix {
+    deduplicate_with_min_reads(matrix, 1)
+}
+
+fn deduplicate_with_min_reads(matrix: &BinaryMatrix, min_reads: usize) -> HaplotypeMatrix {
     let n_reads    = matrix.reads.len();
     let n_variants = matrix.variants.len();
 
@@ -780,7 +841,7 @@ pub fn deduplicate(matrix: &BinaryMatrix) -> HaplotypeMatrix {
             }
         })
         .collect();
-    haplotypes.retain(|h| h.count >= MIN_READS);
+    haplotypes.retain(|h| h.count >= min_reads);
     // Deterministic ordering: fewest mutations first, then lexicographic profile
     haplotypes.sort_by(|a, b| {
         let ma: usize = a.profile.iter().filter_map(|&x| x).map(usize::from).sum();
@@ -835,12 +896,14 @@ pub fn write_haplotype_map(hap_matrix: &HaplotypeMatrix, path: &str) -> Result<(
     let mut w = BufWriter::new(
         File::create(path).with_context(|| format!("Cannot create {path}"))?,
     );
-    writeln!(w, "haplotype_id\tn_mutations\tn_reads\tread_name")?;
+    writeln!(w, "haplotype_id\tn_mutations\tn_reads\tread_name\tvariants")?;
     for hap in &hap_matrix.haplotypes {
-        let n_mut: usize = hap.profile.iter().filter_map(|&b| b).map(usize::from).sum();
+        let variants: Vec<_> = hap_matrix.variants.iter().zip(&hap.profile)
+            .filter_map(|(name, &call)| (call == Some(1)).then_some(name.as_str()))
+            .collect();
         let readlist = hap.reads.join(",");
         assert_eq!(hap.count, hap.reads.len());
-        writeln!(w, "{}\t{n_mut}\t{}\t{readlist}", hap.id, hap.count)?;
+        writeln!(w, "{}\t{}\t{}\t{readlist}\t{}", hap.id, variants.len(), hap.count, variants.join(","))?;
 
     }
     // Always represent the ancestral haplotype (the tree root: no heteroplasmic variants).
@@ -849,7 +912,7 @@ pub fn write_haplotype_map(hap_matrix: &HaplotypeMatrix, path: &str) -> Result<(
         .iter()
         .any(|h| !h.profile.iter().any(|&b| b == Some(1)));
     if !has_ancestral {
-        writeln!(w, "Hroot\t0\t0\t")?;
+        writeln!(w, "Hroot\t0\t0\t\t")?;
     }
     Ok(())
 }
@@ -879,19 +942,6 @@ pub fn resolve_hp_rates(
     )
 }
 
-/// Errors when no read profile is backed by at least `MIN_READS` reads (all were dropped).
-fn ensure_haplotypes(hap_matrix: &HaplotypeMatrix) -> Result<()> {
-    if hap_matrix.haplotypes.is_empty() {
-        bail!(
-            "No haplotypes remain: every distinct read profile is backed by fewer \
-             than {MIN_READS} reads. This usually means the input is too shallow \
-             or too noisy; widening --min-hf / --max-hf admits more variants and \
-             so more distinguishable haplotypes."
-        );
-    }
-    Ok(())
-}
-
 pub fn start(
     matrix_file: &str,
     vcf_file: Option<&str>,
@@ -901,6 +951,7 @@ pub fn start(
     fn_rate: f64,
     hp_rates: (f64, f64),
     tracts: &[crate::tracts::Tract],
+    include_non_snvs: bool,
     mcmc_iterations: usize,
     mcmc_chains: usize,
     debug: bool,
@@ -910,56 +961,240 @@ pub fn start(
     info!("SCITE fp={fp_rate}, fn={fn_rate}, hp_fp={}, hp_fn={}", hp_rates.0, hp_rates.1);
 
     // ── Step 1: decide how HF is judged, then filter the binary matrix ────────
-    let hf = match vcf_file {
+    let (hf, reference_name) = match vcf_file {
         Some(path) => {
             info!("[1/4] Parsing VCF: {}", path);
-            HfFilter::FromVcf { map: parse_vcf(path, min_hf, max_hf)?, min: min_hf, max: max_hf }
+            let (map, reference_name) = parse_vcf(path)?;
+            (HfFilter::FromVcf { map, min: min_hf, max: max_hf }, reference_name)
         }
         None => {
             info!("[1/4] No VCF provided; HF recomputed from the matrix itself.");
-            HfFilter::FromMatrix { min: min_hf, max: max_hf }
+            (HfFilter::FromMatrix { min: min_hf, max: max_hf }, None)
         }
     };
 
     info!("[1/4] Loading and filtering matrix: {}", matrix_file);
-    let raw = read_raw_matrix(
+    let raw = read_sample_matrix(matrix_file, reference_name.as_deref())?;
+    run(raw, hf, fp_rate, fn_rate, hp_rates, tracts, include_non_snvs, mcmc_iterations, mcmc_chains, debug, output_prefix)
+}
+
+/// Read one sample's matrix CSV and drop the synthetic reference molecule, if present.
+fn read_sample_matrix(matrix_file: &str, reference_name: Option<&str>) -> Result<RawMatrix> {
+    let mut raw = read_raw_matrix(
         File::open(matrix_file)
             .with_context(|| format!("Cannot read matrix CSV: {matrix_file}"))?,
     )?;
-    // An empty slice is the identity.
-    if tracts.is_empty() {
-        info!("[lineage] HP tract collapse: off (pass --collapse-hp to enable)");
-    } else {
-        info!("[lineage] HP tract collapse: on ({} tracts)", tracts.len());
+    // Older caller outputs can contain the reference path as a synthetic molecule.
+    let reference_name = reference_name.unwrap_or("chrM");
+    if let Some(column) = raw.reads.iter().position(|read| read == reference_name || read == "chrM") {
+        raw.reads.remove(column);
+        for row in &mut raw.data {
+            row.remove(column);
+        }
     }
-    let raw = collapse_tracts(raw, tracts);
-    let binary = filter_matrix(&raw, &hf, tracts);
-    if binary.variants.is_empty() {
-        bail!(
-            "No informative variants remain after filtering. \
-             Try adjusting --min-hf / --max-hf thresholds."
-        );
+    Ok(raw)
+}
+
+/// One sample of a multi-sample run: its matrix and, with a VCF, the PASS alleles it contributes.
+pub struct SampleMatrix {
+    pub name: String,
+    pub raw: RawMatrix,
+    /// `None` without a VCF: every matrix row is contributed.
+    pub pass: Option<BTreeSet<String>>,
+}
+
+/// Keep `target` randomly chosen reads (in their original order); a no-op when the sample has no more than that.
+pub fn downsample_reads(raw: &mut RawMatrix, target: usize, seed: u64) {
+    use rand::SeedableRng;
+    let n = raw.reads.len();
+    if n <= target {
+        return;
+    }
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let mut keep = rand::seq::index::sample(&mut rng, n, target).into_vec();
+    keep.sort_unstable();
+    raw.reads = keep.iter().map(|&i| std::mem::take(&mut raw.reads[i])).collect();
+    for row in &mut raw.data {
+        *row = keep.iter().map(|&i| row[i]).collect();
+    }
+}
+
+/// Merge per-sample matrices over the union of the alleles each sample contributes, in genome order.
+/// Reads are renamed `<sample>:<read>`.
+///
+/// A sample that has a row for a union allele keeps its own calls (PASS there or not). Where it has
+/// no row, the allele was never called in that sample, so a read is set to reference when the
+/// sample's nearest rows on both sides (circularly) cover it, and left missing otherwise. Leaving
+/// every such cell missing would give two samples' private alleles no co-covering read, and
+/// mutually exclusive lineages could then nest.
+pub fn merge_samples(samples: &[SampleMatrix]) -> RawMatrix {
+    let position = |name: &str| parse_variant_name(name).map_or(u64::MAX, |(pos, _, _)| pos);
+
+    let mut union: BTreeSet<(u64, &str)> = BTreeSet::new();
+    for sample in samples {
+        for name in &sample.raw.variants {
+            if sample.pass.as_ref().is_none_or(|pass| pass.contains(name)) {
+                union.insert((position(name), name));
+            }
+        }
     }
 
-    // ── Step 2: deduplicate reads into haplotypes ───────────────────────────────
-    info!("[2/4] Deduplicating reads into haplotypes...");
-    let hap_matrix = deduplicate(&binary);
-    info!("[2/4] Found {} haplotypes across {} variants.", hap_matrix.haplotypes.len(), hap_matrix.variants.len());
-    ensure_haplotypes(&hap_matrix)?;
-    // Variant pairs violating the infinite-sites assumption hint at recurrent/back mutation or recombination.
-    let violations = four_gamete_test(&hap_matrix);
-    if !violations.is_empty() {
+    let n_reads: usize = samples.iter().map(|s| s.raw.reads.len()).sum();
+    let mut data: Vec<Vec<Option<u8>>> = (0..union.len()).map(|_| Vec::with_capacity(n_reads)).collect();
+    let mut reads = Vec::with_capacity(n_reads);
+    for sample in samples {
+        reads.extend(sample.raw.reads.iter().map(|read| format!("{}:{read}", sample.name)));
+        let row_of: HashMap<&str, usize> =
+            sample.raw.variants.iter().map(String::as_str).zip(0..).collect();
+        // The sample's own rows in genome order: where a read's coverage is known.
+        let mut by_pos: Vec<(u64, usize)> = sample.raw.variants.iter().enumerate()
+            .filter_map(|(i, name)| parse_variant_name(name).map(|(pos, _, _)| (pos, i)))
+            .collect();
+        by_pos.sort_unstable();
+        let (mut n_filled, mut n_missing) = (0usize, 0usize);
+        for (out, &(pos, name)) in data.iter_mut().zip(&union) {
+            if let Some(&row) = row_of.get(name) {
+                out.extend_from_slice(&sample.raw.data[row]);
+                continue;
+            }
+            if by_pos.is_empty() || pos == u64::MAX {
+                out.extend(std::iter::repeat_n(None, sample.raw.reads.len()));
+                n_missing += sample.raw.reads.len();
+                continue;
+            }
+            // Nearest rows at or before / at or after `pos`, wrapping around the circular genome.
+            let after = by_pos.partition_point(|&(p, _)| p < pos);
+            let before = by_pos.partition_point(|&(p, _)| p <= pos);
+            let left = &sample.raw.data[by_pos[before.checked_sub(1).unwrap_or(by_pos.len() - 1)].1];
+            let right = &sample.raw.data[by_pos[after % by_pos.len()].1];
+            for (l, r) in left.iter().zip(right) {
+                let spanned = l.is_some() && r.is_some();
+                n_filled += usize::from(spanned);
+                n_missing += usize::from(!spanned);
+                out.push(spanned.then_some(0));
+            }
+        }
         info!(
-            "[2/4] Four-gamete test: {} variant pair(s) violate the infinite-sites assumption.",
-            violations.len()
+            "[lineage] {}: {} read(s), {} of {} union variant(s) in its matrix;              absent cells: {} set to reference, {} left missing",
+            sample.name, sample.raw.reads.len(),
+            union.iter().filter(|(_, name)| row_of.contains_key(name)).count(), union.len(),
+            n_filled, n_missing
         );
     }
-    if debug {
-        write_haplotype_map(&hap_matrix, &format!("{output_prefix}.raw_haplotype_map.tsv"))?;
+
+    RawMatrix { variants: union.into_iter().map(|(_, name)| name.to_string()).collect(), reads, data }
+}
+
+/// Write a [`RawMatrix`] in the Himito `.matrix.csv` layout (empty cell = uncovered).
+fn write_raw_matrix(raw: &RawMatrix, path: &str) -> Result<()> {
+    let mut w = BufWriter::new(File::create(path).with_context(|| format!("Cannot create {path}"))?);
+    writeln!(w, ",{}", raw.reads.join(","))?;
+    for (name, row) in raw.variants.iter().zip(&raw.data) {
+        let cells: Vec<String> = row.iter().map(|c| c.map_or(String::new(), |v| v.to_string())).collect();
+        writeln!(w, "{name},{}", cells.join(","))?;
+    }
+    Ok(())
+}
+
+/// Joint lineage of several samples (e.g. a trio): each matrix is restricted to its VCF's PASS
+/// alleles (when VCFs are given), downsampled to the smallest sample's read count unless
+/// `downsample_seed` is `None`, and merged; heteroplasmy is then judged on the merged matrix.
+pub fn start_multi(
+    matrix_files: &[&str],
+    vcf_files: &[&str],
+    sample_names: &[String],
+    downsample_seed: Option<u64>,
+    min_hf: f64,
+    max_hf: f64,
+    fp_rate: f64,
+    fn_rate: f64,
+    hp_rates: (f64, f64),
+    tracts: &[crate::tracts::Tract],
+    include_non_snvs: bool,
+    mcmc_iterations: usize,
+    mcmc_chains: usize,
+    debug: bool,
+    output_prefix: &str,
+) -> Result<()> {
+    if sample_names.len() != matrix_files.len() {
+        bail!("{} matrix file(s) but {} sample name(s); give one --sample-names entry per matrix",
+            matrix_files.len(), sample_names.len());
+    }
+    if !vcf_files.is_empty() && vcf_files.len() != matrix_files.len() {
+        bail!("{} matrix file(s) but {} VCF(s); give one VCF per matrix, in the same order, or none",
+            matrix_files.len(), vcf_files.len());
+    }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(dup) = sample_names.iter().find(|name| !seen.insert(name.as_str())) {
+        bail!("Sample name '{dup}' is given more than once");
+    }
+    info!("Starting multi-sample lineage analysis of {} samples...", matrix_files.len());
+
+    let mut samples = Vec::with_capacity(matrix_files.len());
+    for (i, (matrix_file, name)) in matrix_files.iter().zip(sample_names).enumerate() {
+        let (pass, reference_name) = match vcf_files.get(i) {
+            Some(path) => {
+                let (map, reference_name) = parse_vcf(path)?;
+                (Some(map.into_keys().collect::<BTreeSet<_>>()), reference_name)
+            }
+            None => (None, None),
+        };
+        let raw = read_sample_matrix(matrix_file, reference_name.as_deref())?;
+        info!("[1/4] {name}: {} read(s), {} variant(s) from {matrix_file}", raw.reads.len(), raw.variants.len());
+        samples.push(SampleMatrix { name: name.clone(), raw, pass });
     }
 
-    // ── Step 3: SCITE mutation-tree search (NJ-informed MCMC) ─────────────────
-    info!("[3/4] Running SCITE mutation-tree search...");
+    if let Some(seed) = downsample_seed {
+        let target = samples.iter().map(|s| s.raw.reads.len()).min().unwrap_or(0);
+        if target == 0 {
+            bail!("A sample has no reads; cannot balance read counts");
+        }
+        for (i, sample) in samples.iter_mut().enumerate() {
+            let before = sample.raw.reads.len();
+            downsample_reads(&mut sample.raw, target, seed.wrapping_add(i as u64));
+            info!("[1/4] {}: downsampled {before} -> {} read(s)", sample.name, sample.raw.reads.len());
+        }
+    }
+
+    let raw = merge_samples(&samples);
+    write_raw_matrix(&raw, &format!("{output_prefix}.merged.matrix.csv"))?;
+    info!("[1/4] Merged matrix: {} variant(s) x {} read(s); HF recomputed from it.", raw.variants.len(), raw.reads.len());
+    let hf = HfFilter::FromMatrix { min: min_hf, max: max_hf };
+    run(raw, hf, fp_rate, fn_rate, hp_rates, tracts, include_non_snvs, mcmc_iterations, mcmc_chains, debug, output_prefix)
+}
+
+/// Filter `raw`, infer the tree and write every output.
+fn run(
+    raw: RawMatrix,
+    hf: HfFilter,
+    fp_rate: f64,
+    fn_rate: f64,
+    hp_rates: (f64, f64),
+    tracts: &[crate::tracts::Tract],
+    include_non_snvs: bool,
+    mcmc_iterations: usize,
+    mcmc_chains: usize,
+    debug: bool,
+    output_prefix: &str,
+) -> Result<()> {
+    let homoplasmic = hf.homoplasmic_variants(&raw);
+    // Only copy the full matrix when constructing collapsed tract alleles.
+    let collapsed;
+    let analysis_raw = if include_non_snvs && !tracts.is_empty() {
+        collapsed = collapse_tracts(raw.clone(), tracts);
+        &collapsed
+    } else {
+        &raw
+    };
+    let mut binary = filter_matrix(analysis_raw, &hf, tracts, include_non_snvs);
+    // Without tract collapse, calls inside the poly-C tracts are too sparse to place on a tree:
+    // a single read can nest another variant under one, and cleaning then copies it to every carrier.
+    let poly_c = if tracts.is_empty() { drop_poly_c_rows(&mut binary) } else { BTreeSet::new() };
+    if !poly_c.is_empty() {
+        info!("[lineage] {} poly-C tract variant(s) left out of the tree", poly_c.len());
+    }
+    info!("[lineage] {} informative and {} homoplasmic variant(s)", binary.variants.len(), homoplasmic.len());
+
     let out = crate::scite::run_scite_pipeline(
         &binary,
         fp_rate,
@@ -971,27 +1206,109 @@ pub fn start(
         output_prefix,
     )?;
 
-    // Near-fixed homoplasmies were removed by the HF ceiling before the tree was built; report them as all-present rows.
-    let fixed_homoplasmies = collect_fixed_homoplasmies(&raw, max_hf, &binary.variants);
-    if !fixed_homoplasmies.is_empty() {
-        info!(
-            "[3/4] Recovered {} near-fixed homoplasmic variant(s) excluded by the HF ceiling.",
-            fixed_homoplasmies.len()
-        );
-    }
     let mut cleaned = out.cleaned;
-    crate::rootblock::append_block_to_cleaned(&mut cleaned, &fixed_homoplasmies);
-    crate::scite::write_cleaned_matrix(&cleaned, &format!("{output_prefix}.cleaned_matrix_all_variants.csv"))?;
+    let mut included: BTreeSet<_> = cleaned.variants.iter().cloned().collect();
+    // Eligible rows the model did not use stay in the export as all-reference placeholders,
+    // whether or not any other variant was informative. A row above the HF ceiling is mostly
+    // alt, so it is left out rather than written as reference.
+    for (name, row) in analysis_raw.variants.iter().zip(&analysis_raw.data) {
+        if hf.admits_export(name) && (include_non_snvs || is_snv(name))
+            && !homoplasmic.contains(name) && !hf.above_ceiling(name, row_hf(row).2, tracts)
+            && !poly_c.contains(name)
+            && included.insert(name.clone())
+        {
+            cleaned.variants.push(name.clone());
+            cleaned.data.push(vec![0; cleaned.reads.len()]);
+        }
+    }
+    for name in &homoplasmic {
+        if (include_non_snvs || is_snv(name)) && included.insert(name.clone()) {
+            cleaned.variants.push(name.clone());
+            cleaned.data.push(vec![1; cleaned.reads.len()]);
+        }
+    }
 
-    // ── Step 4: write final haplotype map (filtered by SCITE) ─────────────────
-    let cleaned_hap_matrix = out.cleaned_haplotypes;
-    info!(
-        "[4/4] Cleaned reads deduplicated into {} haplotypes across {} variants.",
-        cleaned_hap_matrix.haplotypes.len(),
-        cleaned_hap_matrix.variants.len()
-    );
-    ensure_haplotypes(&cleaned_hap_matrix)?;
-    write_haplotype_map(&cleaned_hap_matrix, &format!("{output_prefix}.cleaned_haplotype_map.tsv"))
+    let mut tract_derived = BTreeSet::new();
+    if include_non_snvs {
+        crate::scite::write_cleaned_matrix(
+            &cleaned,
+            &format!("{output_prefix}.cleaned_matrix_including_non_snvs.csv"),
+        )?;
+        // Tract collapse folded in-tract SNVs into tract alleles; give them back to the SNV matrix.
+        let derived = tract_snv_rows(&raw, analysis_raw, &cleaned, tracts, |name| {
+            hf.admits_export(name) && !homoplasmic.contains(name)
+        });
+        (cleaned.variants, cleaned.data) = cleaned.variants.into_iter().zip(cleaned.data)
+            .filter(|(name, _)| is_snv(name) && hf.admits_export(name))
+            .unzip();
+        for (name, row) in derived {
+            tract_derived.insert(name.clone());
+            cleaned.variants.push(name);
+            cleaned.data.push(row);
+        }
+    }
+    crate::scite::write_cleaned_matrix(&cleaned, &format!("{output_prefix}.cleaned_matrix_all_variants.csv"))?;
+    crate::lineage_report::write_imputation_summary(
+        &raw, &binary, &cleaned, &homoplasmic, &tract_derived, &out.rates, out.log_likelihood,
+        &format!("{output_prefix}.imputation_summary.json"),
+    )?;
+    write_haplotype_map(&out.cleaned_haplotypes, &format!("{output_prefix}.cleaned_haplotype_map.tsv"))
+}
+
+/// Remove the rows of `binary` that overlap a poly-C tract, returning their names. They are left
+/// out of the export too: an all-reference placeholder would misstate a variant many reads carry.
+fn drop_poly_c_rows(binary: &mut BinaryMatrix) -> BTreeSet<String> {
+    let mut dropped = BTreeSet::new();
+    let (variants, data) = std::mem::take(&mut binary.variants)
+        .into_iter()
+        .zip(std::mem::take(&mut binary.data))
+        .filter(|(name, _)| !crate::tracts::in_poly_c_tract(name) || !dropped.insert(name.clone()))
+        .unzip();
+    (binary.variants, binary.data) = (variants, data);
+    dropped
+}
+
+/// Cleaned rows for the SNVs that tract collapse folded into tract alleles (`raw` rows missing from
+/// `collapsed`). A read carries the SNV when its cleaned tract allele is one whose observed carriers
+/// mostly had that SNV called.
+fn tract_snv_rows(
+    raw: &RawMatrix,
+    collapsed: &RawMatrix,
+    cleaned: &crate::scite::CleanedMatrix,
+    tracts: &[crate::tracts::Tract],
+    eligible: impl Fn(&str) -> bool,
+) -> Vec<(String, Vec<u8>)> {
+    if tracts.is_empty() {
+        return Vec::new();
+    }
+    let kept: std::collections::HashSet<&str> = collapsed.variants.iter().map(String::as_str).collect();
+    let collapsed_row: HashMap<&str, &Vec<Option<u8>>> =
+        collapsed.variants.iter().map(String::as_str).zip(&collapsed.data).collect();
+    let mut rows = Vec::new();
+    for (name, snv_calls) in raw.variants.iter().zip(&raw.data) {
+        if kept.contains(name.as_str()) || !is_snv(name) || !eligible(name) {
+            continue;
+        }
+        let Some((pos, _, _)) = parse_variant_name(name) else { continue };
+        let Some(tract) = tracts.iter().find(|t| (t.start..=t.end).contains(&pos)) else { continue };
+        let prefix = crate::tracts::tract_allele_name(tract, "");
+        let mut row = vec![0u8; cleaned.reads.len()];
+        for (allele, allele_cleaned) in cleaned.variants.iter().zip(&cleaned.data) {
+            let Some(observed) = collapsed_row.get(allele.as_str()).filter(|_| allele.starts_with(&prefix)) else {
+                continue;
+            };
+            let carriers = observed.iter().filter(|c| **c == Some(1)).count();
+            let with_snv = observed.iter().zip(snv_calls)
+                .filter(|(a, s)| **a == Some(1) && **s == Some(1)).count();
+            if 2 * with_snv > carriers {
+                for (out, &call) in row.iter_mut().zip(allele_cleaned) {
+                    *out |= call;
+                }
+            }
+        }
+        rows.push((name.clone(), row));
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -1030,7 +1347,7 @@ mod tests {
 
     /// Parse `csv` and filter it without tract collapse.
     fn filter_from_csv(csv: &str, hf: &HfFilter) -> BinaryMatrix {
-        filter_matrix(&read_raw_matrix(Cursor::new(csv)).unwrap(), hf, &[])
+        filter_matrix(&read_raw_matrix(Cursor::new(csv)).unwrap(), hf, &[], true)
     }
 
     /// Write a one-sample chrM VCF with HF in FORMAT to the temp dir.
@@ -1117,18 +1434,6 @@ mod tests {
     }
 
     #[test]
-    fn collect_fixed_homoplasmies_finds_supported_near_fixed_sites_not_already_kept() {
-        // m.100: 4/4, recovered. m.200: 3/4, heteroplasmic. m.300: one alt call only. m.400: already kept.
-        let csv = "variant,r1,r2,r3,r4\n\
-                   m.100A>G,1,1,1,1\n\
-                   m.200C>T,1,1,1,0\n\
-                   m.300G>A,1,,,\n\
-                   m.400T>C,1,1,1,1\n";
-        let raw = read_raw_matrix(Cursor::new(csv)).unwrap();
-        assert_eq!(collect_fixed_homoplasmies(&raw, 0.95, &["m.400T>C".to_string()]), vec!["m.100A>G"]);
-    }
-
-    #[test]
     fn deduplicate_treats_different_missing_patterns_as_different_haplotypes() {
         let matrix = BinaryMatrix {
             variants: vec!["m.100A>G".to_string()],
@@ -1142,7 +1447,7 @@ mod tests {
     #[test]
     fn write_haplotype_map_adds_a_synthetic_root_only_without_an_ancestral_haplotype() {
         let path = std::env::temp_dir().join("himito_test_hapmap.tsv");
-        for (profile, rows) in [("1", "H0000\t1\t2\tr1,r2\nHroot\t0\t0\t\n"), ("0", "H0000\t0\t2\tr1,r2\n")] {
+        for (profile, rows) in [("1", "H0000\t1\t2\tr1,r2\tm.100A>G\nHroot\t0\t0\t\t\n"), ("0", "H0000\t0\t2\tr1,r2\t\n")] {
             let hap_matrix = HaplotypeMatrix {
                 variants: vec!["m.100A>G".to_string()],
                 haplotypes: vec![Haplotype {
@@ -1155,7 +1460,7 @@ mod tests {
             write_haplotype_map(&hap_matrix, path.to_str().unwrap()).unwrap();
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
-                format!("haplotype_id\tn_mutations\tn_reads\tread_name\n{rows}")
+                format!("haplotype_id\tn_mutations\tn_reads\tread_name\tvariants\n{rows}")
             );
         }
         std::fs::remove_file(&path).ok();
@@ -1223,7 +1528,7 @@ mod tests {
              chrM\t200\t.\tC\tT\t.\tPASS\t.\tHF\t0.9\n\
              chrM\t100\t.\tA\tG\t.\tPASS\t.\tHF\t0.99\n",
         );
-        let map = parse_vcf(path.to_str().unwrap(), 0.0, 1.0).unwrap();
+        let (map, _) = parse_vcf(path.to_str().unwrap()).unwrap();
         std::fs::remove_file(&path).ok();
 
         assert_eq!(map.get("m.100A>G").copied(), Some(0.3_f32 as f64));
@@ -1259,7 +1564,7 @@ mod tests {
         log::set_max_level(log::LevelFilter::Warn);
         let path = write_vcf("himito_test_parse_vcf_norm.vcf", extra_header, "chrM\t100\t.\tA\tG\t.\tPASS\t.\tHF\t0.3\n");
         let (me, start) = (std::thread::current().id(), WARNINGS.lock().unwrap().len());
-        parse_vcf(path.to_str().unwrap(), 0.0, 1.0).unwrap();
+        parse_vcf(path.to_str().unwrap()).unwrap();
         std::fs::remove_file(&path).ok();
         WARNINGS.lock().unwrap()[start..]
             .iter()
@@ -1292,27 +1597,230 @@ mod tests {
     }
 
     /// Run `start` without a VCF on `csv` in a fresh temp dir `dir`; returns the output prefix.
-    fn run_small_lineage(dir: &str, csv: &str, debug: bool, tracts: &[crate::tracts::Tract]) -> String {
+    fn run_small_lineage(dir: &str, csv: &str, debug: bool, tracts: &[crate::tracts::Tract], include_non_snvs: bool) -> String {
         let dir = std::env::temp_dir().join(dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let matrix = dir.join("matrix.csv");
         std::fs::write(&matrix, csv).unwrap();
         let prefix = dir.join("out").to_str().unwrap().to_string();
-        start(matrix.to_str().unwrap(), None, 0.01, 0.95, 0.01, 0.1, (0.01, 0.1), tracts, 20, 1, debug, &prefix).unwrap();
+        start(matrix.to_str().unwrap(), None, 0.01, 0.95, 0.01, 0.1, (0.01, 0.1), tracts, include_non_snvs, 20, 1, debug, &prefix).unwrap();
         prefix
     }
 
     #[test]
-    fn debug_gates_the_raw_outputs() {
+    fn default_tree_uses_only_heteroplasmic_snvs_and_retains_all_reads() {
+        // No raw profile has 3 reads: denoising must still proceed.
+        let csv = "variant,r1,r2,r3,r4\nm.100A>G,1,1,0,0\nm.200T>C,1,0,1,0\nm.300A>AC,1,1,0,0\nm.400AT>A,1,1,0,0\nm.500AC>GT,1,1,0,0\nm.600A>G,1,1,1,1\n";
+        let prefix = run_small_lineage("himito_direct_snvs", csv, true, &[], false);
+        let matrix = std::fs::read_to_string(format!("{prefix}.cleaned_matrix_all_variants.csv")).unwrap();
+        assert_eq!(matrix.lines().count(), 4);
+        assert!(matrix.contains("m.600A>G,1,1,1,1"));
+        assert!(matrix.contains("m.100A>G"));
+        assert!(matrix.contains("m.200T>C"));
+        for suffix in [".cleaned_matrix_all_variants.csv", ".cleaned_haplotype_map.tsv", ".mutation_tree.tsv", ".read_lineage.nwk"] {
+            let text = std::fs::read_to_string(format!("{prefix}{suffix}")).unwrap();
+            for excluded in ["m.300A>AC", "m.400AT>A", "m.500AC>GT"] {
+                assert!(!text.contains(excluded), "{excluded} in {suffix}");
+            }
+        }
+        let tree = std::fs::read_to_string(format!("{prefix}.mutation_tree.tsv")).unwrap();
+        assert!(!tree.contains("m.600A>G"));
+        let map = std::fs::read_to_string(format!("{prefix}.cleaned_haplotype_map.tsv")).unwrap();
+        let total: usize = map.lines().skip(1).map(|row| row.split('\t').nth(2).unwrap().parse::<usize>().unwrap()).sum();
+        assert_eq!(total, 4);
+    }
+
+    #[test]
+    fn snv_filter_rejects_indels_mnvs_ambiguous_and_unchanged_alleles_even_with_vcf() {
+        let raw = raw(
+            &["m.100A>G", "m.200C>t", "m.300A>AC", "m.400AC>GT", "m.500N>A", "m.600A>A"],
+            &["1100"; 6],
+        );
+        let vcf = HfFilter::FromVcf { map: raw.variants.iter().map(|v| (v.clone(), 0.5)).collect(), min: 0.01, max: 0.95 };
+        let filtered = filter_matrix(&raw, &vcf, &[], false);
+        assert_eq!(filtered.variants, vec!["m.100A>G", "m.200C>t"]);
+    }
+
+    #[test]
+    fn raw_cooccurrence_is_written_with_or_without_debug() {
         let csv = tripled_csv(&[("m.100A>G", "1100"), ("m.200C>T", "1010")]);
         for debug in [false, true] {
-            let prefix = run_small_lineage(&format!("himito_lineage_debug_{debug}"), &csv, debug, &[]);
-            for suffix in [".raw_haplotype_map.tsv", ".raw_variant_cooccurrence.tsv"] {
-                assert_eq!(Path::new(&format!("{prefix}{suffix}")).exists(), debug, "{suffix} with debug={debug}");
-            }
+            let prefix = run_small_lineage(&format!("himito_lineage_debug_{debug}"), &csv, debug, &[], false);
+            assert_eq!(Path::new(&format!("{prefix}.raw_haplotype_map.tsv")).exists(), debug);
+            let raw_cooccurrence = std::fs::read_to_string(format!("{prefix}.raw_variant_cooccurrence.tsv")).unwrap();
+            assert!(raw_cooccurrence.lines().nth(1).unwrap().starts_with("m.100A>G\tm.200C>T\t12\t3\t3\t3\t3\t"));
             assert!(!Path::new(&format!("{prefix}.cleaned_matrix.csv")).exists());
+            let violations = std::fs::read_to_string(format!("{prefix}.four_gamete_violations.tsv")).unwrap();
+            assert_eq!(violations, "variant_a\tvariant_b\nm.100A>G\tm.200C>T\n");
+            let comparison = std::fs::read_to_string(format!("{prefix}.tree_comparison.tsv")).unwrap();
+            assert!(comparison.lines().nth(1).unwrap().starts_with("compared\t2\t"));
         }
+    }
+
+    #[test]
+    fn poly_c_tract_variants_are_left_out_of_the_tree_and_the_export() {
+        // m.310T>C is called on few reads; the one read carrying it with m.200 must not nest m.200 under it.
+        let csv = "variant,r1,r2,r3,r4,r5,r6,r7,r8\n\
+                   m.100A>G,1,1,1,1,0,0,0,0\n\
+                   m.200C>T,1,1,0,0,0,0,0,0\n\
+                   m.310T>C,1,,,,1,0,,\n\
+                   m.16189T>C,1,1,0,0,0,0,0,0\n";
+        let prefix = run_small_lineage("himito_poly_c_excluded", csv, false, &[], false);
+        let output = |suffix: &str| std::fs::read_to_string(format!("{prefix}.{suffix}")).unwrap();
+        for table in ["variant_cooccurrence.tsv", "raw_variant_cooccurrence.tsv", "mutation_tree.tsv",
+                      "cleaned_matrix_all_variants.csv"] {
+            let text = output(table);
+            assert!(!text.contains("m.310T>C") && !text.contains("m.16189T>C"), "{table}: {text}");
+            assert!(text.contains("m.100A>G") && text.contains("m.200C>T"), "{table}: {text}");
+        }
+    }
+
+    #[test]
+    fn no_informative_variants_preserves_reads_and_writes_zero_placeholders() {
+        let csv = "variant,r1,r2,r3,r4\nm.100A>G,1,0,0,0\nm.200C>T,1,1,1,\nm.300C>CT,1,1,1,1\nm.400T>TA,1,0,0,0\n";
+        let prefix = run_small_lineage("himito_no_informative", csv, true, &[], false);
+        let output = |suffix: &str| std::fs::read_to_string(format!("{prefix}.{suffix}")).unwrap();
+        assert_eq!(output("cleaned_matrix_all_variants.csv"),
+            "variant,r1,r2,r3,r4\nm.100A>G,0,0,0,0\nm.200C>T,1,1,1,1\n");
+        assert_eq!(output("mutation_tree.tsv").lines().nth(1).unwrap(),
+            "0\tROOT\t0\tROOT\t4\tNA\tNA\tNA");
+        assert_eq!(output("mutation_tree.tsv").lines().count(), 2);
+        assert_eq!(output("read_lineage.nwk"), "(H0000_n4:0[&&NHX:reads=4])ROOT;\n");
+        assert!(output("cleaned_haplotype_map.tsv").contains("H0000\t0\t4\tr1,r2,r3,r4"));
+        assert_eq!(output("four_gamete_violations.tsv"), "variant_a\tvariant_b\n");
+        assert_eq!(output("raw_variant_cooccurrence.tsv").lines().count(), 1);
+        assert!(output("tree_comparison.tsv").contains("no_informative_variants\t0\tNA\tNA\tNA\t0.000000\tNA"));
+        let report: serde_json::Value = serde_json::from_str(&output("imputation_summary.json")).unwrap();
+        assert_eq!(report["scite_changes"]["variant_rows"], 0);
+        assert_eq!(report["zero_fallback_changes"]["observed_alt_to_ref"], 1);
+        assert_eq!(report["homoplasmic_changes"]["missing_to_alt"], 1);
+        assert!(report["model"]["log_likelihood_per_observed_call"].is_null());
+    }
+
+    #[test]
+    fn uninformative_rows_are_zero_placeholders_even_beside_an_informative_variant() {
+        // m.200 is a singleton: it does not enter the tree but stays in the export.
+        let csv = "variant,r1,r2,r3,r4,r5,r6\nm.100A>G,1,1,1,0,0,0\nm.200C>T,1,0,0,0,0,0\n";
+        let prefix = run_small_lineage("himito_placeholder_beside_informative", csv, false, &[], false);
+        assert_eq!(std::fs::read_to_string(format!("{prefix}.cleaned_matrix_all_variants.csv")).unwrap(),
+            "variant,r1,r2,r3,r4,r5,r6\nm.100A>G,1,1,1,0,0,0\nm.200C>T,0,0,0,0,0,0\n");
+        let report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{prefix}.imputation_summary.json")).unwrap()).unwrap();
+        assert_eq!(report["variants"][1]["source"], "zero_fallback");
+    }
+
+    #[test]
+    fn rows_above_the_hf_ceiling_are_left_out_of_the_export() {
+        let dir = std::env::temp_dir().join("himito_above_ceiling");
+        std::fs::create_dir_all(&dir).unwrap();
+        let matrix = dir.join("in.csv");
+        // m.300 is at 5/6 = 0.83: above --max-hf 0.8, below the 0.95 homoplasmy line.
+        let rows = "m.200C>T,1,0,0,0,0,0\nm.300G>A,1,1,1,1,1,0\n";
+        let prefix = dir.join("out");
+        let prefix = prefix.to_str().unwrap();
+        for (informative, kept) in [("m.100A>G,1,1,1,0,0,0\n", "m.100A>G,1,1,1,0,0,0\n"), ("", "")] {
+            std::fs::write(&matrix, format!("variant,r1,r2,r3,r4,r5,r6\n{informative}{rows}")).unwrap();
+            start(matrix.to_str().unwrap(), None, 0.01, 0.8, 0.01, 0.1, (0.01, 0.1), &[], false, 20, 1, false, prefix).unwrap();
+            assert_eq!(std::fs::read_to_string(format!("{prefix}.cleaned_matrix_all_variants.csv")).unwrap(),
+                format!("variant,r1,r2,r3,r4,r5,r6\n{kept}m.200C>T,0,0,0,0,0,0\n"));
+        }
+    }
+
+    #[test]
+    fn collapse_hp_keeps_in_tract_snvs_in_the_snv_matrix() {
+        let csv = "variant,r1,r2,r3,r4,r5,r6\nm.100A>G,1,1,1,0,0,0\nm.16189T>C,1,1,1,1,0,0\n";
+        let prefix = run_small_lineage("himito_collapse_keeps_snv", csv, false, KNOWN_TRACTS, true);
+        assert_eq!(std::fs::read_to_string(format!("{prefix}.cleaned_matrix_all_variants.csv")).unwrap(),
+            "variant,r1,r2,r3,r4,r5,r6\nm.100A>G,1,1,1,0,0,0\nm.16189T>C,1,1,1,1,0,0\n");
+        let all = std::fs::read_to_string(format!("{prefix}.cleaned_matrix_including_non_snvs.csv")).unwrap();
+        assert!(all.contains(&hvs1(C10)) && !all.contains("m.16189T>C"), "{all}");
+        let report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{prefix}.imputation_summary.json")).unwrap()).unwrap();
+        assert_eq!(report["variants"][1]["source"], "tract_allele");
+    }
+
+    #[test]
+    fn read_raw_matrix_rejects_malformed_cells_and_duplicate_names() {
+        let read = |csv: &str| read_raw_matrix(Cursor::new(csv.to_string())).map_err(|e| e.to_string());
+        assert!(read("variant,r1,r2\nm.100A>G,1,\nm.200C>T,0,2\n").is_ok());
+        assert!(read("variant,r1,r2\nm.100A>G,1.0,0\n").unwrap_err().contains("'1.0'"));
+        assert!(read("variant,r1,r2\nm.100A>G,NA,0\n").unwrap_err().contains("'NA'"));
+        assert!(read("variant,r1,r1\nm.100A>G,1,0\n").unwrap_err().contains("read 'r1'"));
+        assert!(read("variant,r1,r2\nm.100A>G,1,0\nm.100A>G,0,1\n").unwrap_err().contains("variant 'm.100A>G'"));
+    }
+
+    #[test]
+    fn legacy_reference_columns_are_excluded_before_lineage_inference() {
+        let dir = std::env::temp_dir().join(format!("himito_fixed_reference_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vcf = write_vcf(
+            "himito_fixed_reference.vcf",
+            "##reference=mito_ref\n",
+            "chrM\t100\t.\tA\tG\t.\tPASS\t.\tHF\t1.0\n",
+        );
+        let matrix = dir.join("in.csv");
+        let prefix = dir.join("out");
+        let prefix = prefix.to_str().unwrap();
+
+        for (reference, vcf_path) in [("chrM", None), ("mito_ref", vcf.to_str())] {
+            let reads = (1..=20).map(|i| format!("r{i}")).collect::<Vec<_>>().join(",");
+            let header = format!("variant,{reads},{reference}\n");
+            let calls = ",1".repeat(20);
+            std::fs::write(&matrix, format!("{header}m.100A>G{calls},0\n")).unwrap();
+            start(matrix.to_str().unwrap(), vcf_path, 0.01, 1.0, 0.01, 0.1, (0.01, 0.1),
+                &[], true, 20, 1, false, prefix).unwrap();
+            for suffix in ["cleaned_matrix_all_variants.csv", "cleaned_matrix_including_non_snvs.csv"] {
+                let output = std::fs::read_to_string(format!("{prefix}.{suffix}")).unwrap();
+                assert_eq!(output, format!("variant,{reads}\nm.100A>G{calls}\n"));
+            }
+        }
+        std::fs::remove_file(vcf).ok();
+    }
+
+    #[test]
+    fn vcf_fixed_alleles_are_appended_once_and_excluded_from_the_model() {
+        let vcf = write_vcf(
+            "himito_fixed_output.vcf",
+            "##FILTER=<ID=Potential_Artifact,Description=\"Potential artifact\">\n",
+            "chrM\t100\t.\tA\tG\t.\tPASS\t.\tHF\t0.95\n\
+             chrM\t100\t.\tA\tG\t.\tPASS\t.\tHF\t0.99\n\
+             chrM\t200\t.\tC\tT\t.\tPASS\t.\tHF\t1.0\n\
+             chrM\t300\t.\tA\tG\t.\tPotential_Artifact\t.\tHF\t1.0\n\
+             chrM\t400\t.\tA\tAC\t.\tPASS\t.\tHF\t1.0\n\
+             chrM\t500\t.\tC\tT\t.\tPASS\t.\tHF\t0.5\n",
+        );
+        let dir = std::env::temp_dir().join("himito_fixed_vcf_output");
+        std::fs::create_dir_all(&dir).unwrap();
+        let matrix = dir.join("in.csv");
+        std::fs::write(&matrix, "variant,r1,r2,r3,r4\nm.100A>G,1,1,0,\nm.500C>T,1,1,0,\nm.300A>G,1,1,1,1\n").unwrap();
+        let prefix = dir.join("out");
+        let prefix = prefix.to_str().unwrap();
+        // A permissive max HF still leaves the fixed alleles out of the tree.
+        start(matrix.to_str().unwrap(), vcf.to_str(), 0.01, 1.0, 0.01, 0.1, (0.01, 0.1),
+            &[], false, 20, 1, false, prefix).unwrap();
+        let read = |suffix: &str| std::fs::read_to_string(format!("{prefix}.{suffix}")).unwrap();
+        assert_eq!(read("cleaned_matrix_all_variants.csv"),
+            "variant,r1,r2,r3,r4\nm.500C>T,1,1,0,0\nm.100A>G,1,1,1,1\nm.200C>T,1,1,1,1\n");
+        let tree = read("mutation_tree.tsv");
+        assert!(tree.contains("m.500C>T"));
+        assert!(!tree.contains("m.100A>G") && !tree.contains("m.200C>T"));
+        let report: serde_json::Value = serde_json::from_str(&read("imputation_summary.json")).unwrap();
+        assert_eq!(report["model"]["status"], "fitted");
+        assert_eq!(report["scite_changes"]["observed_calls"], 3);
+        assert_eq!(report["scite_changes"]["missing_to_ref"], 1);
+        assert_eq!(report["homoplasmic_changes"]["variant_rows"], 2);
+        assert_eq!(report["homoplasmic_changes"]["observed_ref_to_alt"], 1);
+        assert_eq!(report["homoplasmic_changes"]["added_cells_without_input_row"], 4);
+        assert_eq!(report["variants"][0]["model_error_rates"]["fp"], 0.01);
+        assert!(report["variants"][1]["model_error_rates"].is_null());
+
+        // Even in the root-only fallback, the VCF excludes the flagged SNV and the export skips the fixed indel.
+        start(matrix.to_str().unwrap(), vcf.to_str(), 0.6, 1.0, 0.01, 0.1, (0.01, 0.1),
+            &[], false, 20, 1, false, prefix).unwrap();
+        assert_eq!(read("cleaned_matrix_all_variants.csv"),
+            "variant,r1,r2,r3,r4\nm.500C>T,0,0,0,0\nm.100A>G,1,1,1,1\nm.200C>T,1,1,1,1\n");
+        std::fs::remove_file(vcf).ok();
     }
 
     #[test]
@@ -1320,10 +1828,13 @@ mod tests {
         let csv = tripled_csv(&[("m.16183A>AC", "1000"), ("m.16189T>TC", "0100"), ("m.100A>G", "1100")]);
         let off: &[crate::tracts::Tract] = &[];
         for (tracts, on) in [(off, false), (KNOWN_TRACTS, true)] {
-            let prefix = run_small_lineage(&format!("himito_lineage_collapse_{on}"), &csv, false, tracts);
-            let out = std::fs::read_to_string(format!("{prefix}.cleaned_matrix_all_variants.csv")).unwrap();
-            assert_eq!(out.contains("m.16183A>AC"), !on, "{out}");
-            assert_eq!(out.contains("m.16189T>TC"), !on, "{out}");
+            let prefix = run_small_lineage(&format!("himito_lineage_collapse_{on}"), &csv, false, tracts, true);
+            let snvs = std::fs::read_to_string(format!("{prefix}.cleaned_matrix_all_variants.csv")).unwrap();
+            assert_eq!(snvs.lines().count(), 2, "{snvs}");
+            assert!(snvs.lines().nth(1).unwrap().starts_with("m.100A>G,"));
+            let out = std::fs::read_to_string(format!("{prefix}.cleaned_matrix_including_non_snvs.csv")).unwrap();
+            // Uncollapsed, the poly-C calls are left out of the tree and the export altogether.
+            assert!(!out.contains("m.16183A>AC") && !out.contains("m.16189T>TC"), "{out}");
             assert_eq!(out.contains("m.16183ACCCCCTCCCC>"), on, "{out}");
         }
     }
@@ -1445,13 +1956,106 @@ mod tests {
                    m.16189T>C,1,1,1,1\n\
                    m.3243A>G,1,1,0,0\n";
         let raw = collapse_tracts(read_raw_matrix(Cursor::new(csv)).unwrap(), KNOWN_TRACTS);
-        let kept = |hf: HfFilter| filter_matrix(&raw, &hf, KNOWN_TRACTS).variants;
-        let vcf = |max| HfFilter::FromVcf { map: [("m.3243A>G".to_string(), 0.5)].into(), min: 0.2, max };
+        let kept = |hf: HfFilter| filter_matrix(&raw, &hf, KNOWN_TRACTS, true).variants;
+        let vcf = |max| HfFilter::FromVcf { map: [("m.3243A>G".to_string(), 0.3)].into(), min: 0.2, max };
         let all = vec![hvs1(C10), hvs1(C11), "m.3243A>G".to_string()];
         assert_eq!(kept(vcf(0.95)), all);
         assert_eq!(kept(HfFilter::FromMatrix { min: 0.2, max: 0.95 }), all);
         // A ceiling below 0.50 drops both tract alleles even on the VCF path.
         assert_eq!(kept(vcf(0.4)), vec!["m.3243A>G"]);
         assert!(kept(HfFilter::FromMatrix { min: 0.2, max: 0.4 }).is_empty());
+    }
+
+    fn sample(name: &str, variants: &[&str], rows: &[&str], pass: Option<&[&str]>) -> SampleMatrix {
+        let mut m = raw(variants, rows);
+        m.reads = (0..m.reads.len()).map(|i| format!("r{i}")).collect();
+        SampleMatrix {
+            name: name.into(),
+            raw: m,
+            pass: pass.map(|p| p.iter().map(|v| v.to_string()).collect()),
+        }
+    }
+
+    #[test]
+    fn downsample_keeps_target_reads_in_order_and_is_seeded() {
+        let mut a = raw(&["m.10A>G", "m.20C>T"], &["0101010101", "1100110011"]);
+        let full = a.clone();
+        let mut b = a.clone();
+        downsample_reads(&mut a, 4, 7);
+        downsample_reads(&mut b, 4, 7);
+        assert_eq!(a, b);
+        assert_eq!(a.reads.len(), 4);
+        assert!(a.data.iter().all(|row| row.len() == 4));
+        let idx: Vec<usize> = a.reads.iter().map(|r| full.reads.iter().position(|f| f == r).unwrap()).collect();
+        assert!(idx.windows(2).all(|w| w[0] < w[1]));
+        for (row, full_row) in a.data.iter().zip(&full.data) {
+            assert_eq!(*row, idx.iter().map(|&i| full_row[i]).collect::<Vec<_>>());
+        }
+        let mut small = full.clone();
+        downsample_reads(&mut small, 10, 7);
+        assert_eq!(small, full);
+    }
+
+    #[test]
+    fn merge_fills_reference_only_between_covered_flanks() {
+        // Mother has rows at 100 and 300; the father's private 200 lies between them, 400 beyond.
+        let mother = sample("M", &["m.100A>G", "m.300C>T"], &["11.", "1.1"], None);
+        let father = sample("F", &["m.200G>A", "m.400T>C"], &["11", "1."], None);
+        let merged = merge_samples(&[mother, father]);
+        assert_eq!(merged.variants, ["m.100A>G", "m.200G>A", "m.300C>T", "m.400T>C"]);
+        assert_eq!(merged.reads, ["M:r0", "M:r1", "M:r2", "F:r0", "F:r1"]);
+        let cells = |s: &str| s.chars().map(|c| c.to_digit(10).map(|d| d as u8)).collect::<Vec<_>>();
+        // 100: father flanks wrap around (400 | 200).
+        assert_eq!(merged.data[0], cells("11.0."));
+        // 200: only mother read 0 covers both 100 and 300.
+        assert_eq!(merged.data[1], cells("0..11"));
+        assert_eq!(merged.data[2], cells("1.10."));
+        // 400: mother flanks wrap around (300 | 100).
+        assert_eq!(merged.data[3], cells("0..1."));
+    }
+
+    #[test]
+    fn merge_keeps_non_pass_rows_only_when_another_sample_contributes_them() {
+        let a = sample("A", &["m.100A>G", "m.200G>A"], &["10", "01"], Some(&["m.100A>G"]));
+        let b = sample("B", &["m.200G>A", "m.300C>T"], &["11", "10"], Some(&["m.200G>A"]));
+        let merged = merge_samples(&[a, b]);
+        // 300 is PASS nowhere; 200 is PASS in B only, and A keeps its own calls for it.
+        assert_eq!(merged.variants, ["m.100A>G", "m.200G>A"]);
+        assert_eq!(merged.data[1], vec![Some(0), Some(1), Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn start_multi_balances_reads_and_writes_merged_matrix() {
+        let dir = std::env::temp_dir().join(format!("himito_multi_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |file: &str, n: usize, rows: &[(&str, &dyn Fn(usize) -> u8)]| {
+            let path = dir.join(file);
+            let mut text = format!(",{}\n", (0..n).map(|i| format!("r{i}")).collect::<Vec<_>>().join(","));
+            for (name, call) in rows {
+                text += &format!("{name},{}\n", (0..n).map(|i| call(i).to_string()).collect::<Vec<_>>().join(","));
+            }
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let one = |_: usize| 1u8;
+        let half = |i: usize| (i % 2) as u8;
+        let father = write("f.csv", 40, &[("m.73A>G", &one), ("m.5000A>G", &one), ("m.16519T>C", &one)]);
+        let mother = write("m.csv", 20, &[("m.73A>G", &one), ("m.3243A>G", &half), ("m.16519T>C", &one)]);
+        let child = write("c.csv", 10, &[("m.73A>G", &one), ("m.3243A>G", &half), ("m.16519T>C", &one)]);
+        let prefix = dir.join("trio").to_str().unwrap().to_string();
+        let names: Vec<String> = ["Father", "Mother", "Proband"].iter().map(|s| s.to_string()).collect();
+        start_multi(&[&father, &mother, &child], &[], &names, Some(1), 0.01, 0.95, 0.01, 0.1, (0.01, 0.1),
+            &[], false, 20, 1, false, &prefix).unwrap();
+        let merged = read_raw_matrix(File::open(format!("{prefix}.merged.matrix.csv")).unwrap()).unwrap();
+        assert_eq!(merged.reads.len(), 30);
+        for name in &names {
+            assert_eq!(merged.reads.iter().filter(|r| r.starts_with(&format!("{name}:"))).count(), 10);
+        }
+        // The father's private allele is reference in the maternal line, not missing.
+        let private = merged.variants.iter().position(|v| v == "m.5000A>G").unwrap();
+        assert_eq!(row_hf(&merged.data[private]), (10, 20, 1.0 / 3.0));
+        assert!(start_multi(&[&father, &mother], &[], &names, Some(1), 0.01, 0.95, 0.01, 0.1, (0.01, 0.1),
+            &[], false, 20, 1, false, &prefix).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

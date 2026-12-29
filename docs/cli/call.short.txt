@@ -16,6 +16,16 @@ Options:
   -o, --output-file <OUTPUT_FILE>
           output VCF path
   -b, --bam <BAM>
-          raw pre-denoise BAM: strand filter, linkage rescue, matrix.csv
+          raw pre-denoise BAM for strand checks, linkage rescue and final read genotyping
+      --snv-min-base-quality <SNV_MIN_BASE_QUALITY>
+          Minimum BAM base quality for SNV frequencies (ont-denoised: 20, others: 0; 0 uses graph counts)
+      --linkage-rescue
+          enable read-linkage rescue of low-frequency SNVs (ONT: on by default with --bam; PacBio: off)
+      --no-linkage-rescue
+          turn off read-linkage rescue of low-frequency SNVs (ONT default)
+      --flag-second-haplotype
+          detect reads that are not the sample's own mtDNA (contamination or mixture) and call each haplotype on its own reads; foreign haplotypes are written to <out>.hapN.vcf and <out>.hapN.matrix.csv
+      --report-second-haplotype
+          with --flag-second-haplotype: report only; keep every read and label the foreign variants FILTER Second_haplotype
   -h, --help
           Print help (see more with '--help')

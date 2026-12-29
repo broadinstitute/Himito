@@ -13,7 +13,7 @@ mod correct;
 mod minorhap;
 mod callnumts;
 mod lineage;
-mod rootblock;
+mod lineage_report;
 mod tracts;
 mod scite;
 mod denoise;
@@ -116,6 +116,10 @@ enum Commands {
         #[clap(long, value_parser, default_value_t = 0.05, hide_short_help = true)]
         strand_bias_threshold: f64,
 
+        /// Minimum BAM base quality for SNV frequencies (ont-denoised: 20, others: 0; 0 uses graph counts)
+        #[clap(long, value_parser = clap::value_parser!(u8).range(0..=93))]
+        snv_min_base_quality: Option<u8>,
+
         /// indels below this HF are flagged Potential_Artifact (preset by data type)
         #[clap(long, value_parser, hide_short_help = true)]
         indel_false_threshold: Option<f64>,
@@ -132,8 +136,12 @@ enum Commands {
         #[clap(long = "no-left-align", action, hide_short_help = true)]
         no_left_align: bool,
 
-        /// turn off read-linkage rescue of low-frequency SNVs (ONT only)
-        #[clap(long = "no-linkage-rescue", action, hide_short_help = true)]
+        /// enable read-linkage rescue of low-frequency SNVs (ONT: on by default; PacBio: off)
+        #[clap(long, action)]
+        linkage_rescue: bool,
+
+        /// turn off read-linkage rescue of low-frequency SNVs (ONT default)
+        #[clap(long, action, conflicts_with = "linkage_rescue")]
         no_linkage_rescue: bool,
 
         /// keep threshold of the denoise site model (ont-denoised only)
@@ -143,6 +151,14 @@ enum Commands {
         /// PacBio opt-in: admit out-of-tract small indels with HF ≥ this (still < indel_false_threshold)
         #[clap(long, value_parser, hide = true)]
         indel_linked_min_hf: Option<f64>,
+
+        /// detect reads that are not the sample's own mtDNA (contamination or mixture) and call each haplotype on its own reads; foreign haplotypes are written to <out>.hapN.vcf and <out>.hapN.matrix.csv
+        #[clap(long, action)]
+        flag_second_haplotype: bool,
+
+        /// with --flag-second-haplotype: report only; keep every read and label the foreign variants FILTER Second_haplotype
+        #[clap(long, action, requires = "flag_second_haplotype")]
+        report_second_haplotype: bool,
     },
 
     /// Filter reads derived from Numts
@@ -297,7 +313,7 @@ enum Commands {
         #[clap(short, long, value_parser, required = true)]
         output_file: PathBuf,
 
-        /// raw pre-denoise BAM: strand filter, linkage rescue, matrix.csv
+        /// raw pre-denoise BAM for strand checks, linkage rescue and final read genotyping
         #[clap(short = 'b', long = "bam", alias = "input-bam", value_parser)]
         bam: Option<PathBuf>,
 
@@ -325,6 +341,10 @@ enum Commands {
         #[clap(long, value_parser, default_value_t = 0.01, hide_short_help = true)]
         strand_bias_threshold: f64,
 
+        /// Minimum BAM base quality for SNV frequencies (ont-denoised: 20, others: 0; 0 uses graph counts)
+        #[clap(long, value_parser = clap::value_parser!(u8).range(0..=93))]
+        snv_min_base_quality: Option<u8>,
+
         /// indels below this HF are flagged Potential_Artifact (preset by data type)
         #[clap(long, value_parser, hide_short_help = true)]
         indel_false_threshold: Option<f64>,
@@ -341,9 +361,25 @@ enum Commands {
         #[clap(long = "no-left-align", action, hide_short_help = true)]
         no_left_align: bool,
 
+        /// enable read-linkage rescue of low-frequency SNVs (ONT: on by default with --bam; PacBio: off)
+        #[clap(long, action, requires = "bam")]
+        linkage_rescue: bool,
+
+        /// turn off read-linkage rescue of low-frequency SNVs (ONT default)
+        #[clap(long, action, conflicts_with = "linkage_rescue")]
+        no_linkage_rescue: bool,
+
         /// PacBio opt-in: admit out-of-tract small indels with HF ≥ this (still < indel_false_threshold)
         #[clap(long, value_parser, hide = true)]
         indel_linked_min_hf: Option<f64>,
+
+        /// detect reads that are not the sample's own mtDNA (contamination or mixture) and call each haplotype on its own reads; foreign haplotypes are written to <out>.hapN.vcf and <out>.hapN.matrix.csv
+        #[clap(long, action)]
+        flag_second_haplotype: bool,
+
+        /// with --flag-second-haplotype: report only; keep every read and label the foreign variants FILTER Second_haplotype
+        #[clap(long, action, requires = "flag_second_haplotype")]
+        report_second_haplotype: bool,
     },
 
     /// Extract Major Haplotype as Fasta file from Graph
@@ -459,16 +495,28 @@ enum Commands {
         emit_bnd: bool,
     },
 
-    /// Infer mitochondrial lineage tree from Himito read_var matrix CSV and heteroplasmic variants
+    /// Infer mitochondrial lineage from read haplotypes using heteroplasmic SNVs by default
     #[clap(arg_required_else_help = true)]
     Lineage {
-        /// Himito matrix CSV (<prefix>.matrix.csv)
-        #[clap(short, long, value_parser, required = true)]
-        matrix_file: PathBuf,
+        /// Himito matrix CSV (<prefix>.matrix.csv); several, one per sample, for a joint tree
+        #[clap(short, long, short_alias = 'i', alias = "input", value_parser, required = true, num_args = 1..)]
+        matrix_file: Vec<PathBuf>,
 
-        /// Himito VCF; restricts the analysis to its heteroplasmic sites
-        #[clap(short, long, value_parser)]
-        vcf_file: Option<PathBuf>,
+        /// Himito VCF; restricts the analysis to its heteroplasmic sites (several matrices: one VCF each, PASS alleles only)
+        #[clap(short, long, value_parser, num_args = 1..)]
+        vcf_file: Vec<PathBuf>,
+
+        /// sample names, one per matrix in the same order; reads become <sample>:<read>
+        #[clap(short, long, value_parser, num_args = 1..)]
+        sample_names: Vec<String>,
+
+        /// keep every read of every sample instead of downsampling to the smallest sample
+        #[clap(long, action)]
+        no_downsample: bool,
+
+        /// seed of the per-sample read downsampling
+        #[clap(long, value_parser, default_value_t = 42, hide_short_help = true)]
+        downsample_seed: u64,
 
         /// sequencing data type; sets the SCITE error-rate preset
         #[clap(
@@ -479,37 +527,41 @@ enum Commands {
         )]
         data_type: String,
 
-        /// output prefix; writes <prefix>.haplotype_map.tsv and the trees
+        /// output prefix; writes <prefix>.cleaned_haplotype_map.tsv and the trees
         #[clap(short, long, value_parser, required = true)]
         output_prefix: String,
 
         /// minimum heteroplasmic frequency (inclusive) of a variant
-        #[clap(long, value_parser, default_value_t = 0.01)]
+        #[clap(long, value_parser = parse_fraction, default_value_t = 0.01)]
         min_hf: f64,
 
-        /// maximum heteroplasmic frequency (exclusive); excludes fixed variants
-        #[clap(long, value_parser, default_value_t = 0.95)]
+        /// maximum heteroplasmic frequency (exclusive, at most 0.95); excludes fixed variants
+        #[clap(long, value_parser = parse_fraction, default_value_t = 0.95)]
         max_hf: f64,
 
+        /// include heteroplasmic indels and other non-SNV alleles in the tree
+        #[clap(long, action)]
+        include_non_snvs: bool,
+
         /// SCITE false-positive rate (preset by data type)
-        #[clap(long, value_parser, hide_short_help = true)]
+        #[clap(long, value_parser = parse_error_rate, hide_short_help = true)]
         fp_rate: Option<f64>,
 
         /// SCITE false-negative rate (preset by data type)
-        #[clap(long, value_parser, hide_short_help = true)]
+        #[clap(long, value_parser = parse_error_rate, hide_short_help = true)]
         fn_rate: Option<f64>,
 
         /// SCITE false-positive rate in HP tracts (twice --fp-rate, capped at 0.5)
-        #[clap(long, value_parser, hide_short_help = true)]
+        #[clap(long, value_parser = parse_error_rate, hide_short_help = true)]
         hp_fp_rate: Option<f64>,
 
         /// SCITE false-negative rate in HP tracts (twice --fn-rate, capped at 0.5)
-        #[clap(long, value_parser, hide_short_help = true)]
+        #[clap(long, value_parser = parse_error_rate, hide_short_help = true)]
         hp_fn_rate: Option<f64>,
 
-        /// merge equivalent spellings inside known rCRS homopolymer tracts
+        /// merge equivalent HP-tract spellings (requires --include-non-snvs)
         // Tracts: D310 302-315, HVS1-C 16183-16193, CA514 513-525.
-        #[clap(long, action, hide_short_help = true)]
+        #[clap(long, action, hide_short_help = true, requires = "include_non_snvs")]
         collapse_hp: bool,
 
         /// MCMC iterations per chain
@@ -520,7 +572,7 @@ enum Commands {
         #[clap(long, value_parser = parse_positive, default_value_t = 3, hide_short_help = true)]
         mcmc_chains: usize,
 
-        /// also write raw_haplotype_map.tsv and raw_variant_cooccurrence.tsv
+        /// also write raw_haplotype_map.tsv
         #[clap(long, action, hide_short_help = true)]
         debug: bool,
     }
@@ -533,6 +585,18 @@ fn parse_positive(s: &str) -> Result<usize, String> {
         Ok(n) if n >= 1 => Ok(n),
         _ => Err(format!("must be a positive integer, got {s}")),
     }
+}
+
+/// A frequency in [0, 1].
+fn parse_fraction(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if (0.0..=1.0).contains(&v) { Ok(v) } else { Err(format!("must be in [0, 1], got {v}")) }
+}
+
+/// A SCITE error rate in [0, 0.5]; above 0.5 a call would count as evidence for the opposite state.
+fn parse_error_rate(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if (0.0..=0.5).contains(&v) { Ok(v) } else { Err(format!("must be in [0, 0.5], got {v}")) }
 }
 
 fn parse_protect_vaf(s: &str) -> Result<f64, String> {
@@ -576,15 +640,20 @@ fn main() {
             heteroplasmic_frequency_threshold,
             maximal_mt_depth,
             strand_bias_threshold,
+            snv_min_base_quality,
             indel_false_threshold,
             permutation_frequency_threshold,
             permutation_rounds,
             no_left_align,
+            linkage_rescue,
             no_linkage_rescue,
             denoise_keep_vaf,
             indel_linked_min_hf,
+            flag_second_haplotype,
+            report_second_haplotype,
         } => {
             let left_align = !no_left_align;
+            let linkage_rescue = call::resolve_linkage_rescue(&data_type, linkage_rescue, no_linkage_rescue);
             let (p_value_threshold, frequency_threshold, permutation_frequency_threshold) =
                 call::resolve_thresholds(&data_type, p_value_threshold, heteroplasmic_frequency_threshold, permutation_frequency_threshold);
             let indel_false_threshold = call::resolve_indel_false_threshold(&data_type, indel_false_threshold);
@@ -604,13 +673,18 @@ fn main() {
             
             // ont-denoised builds the graph from a denoised copy of the mt BAM (indel correction on).
             let mut build_bam = mt_output.clone();
+            let mut call_type = data_type.as_str();
             if data_type == "ont-denoised" {
                 let denoised = output_prefix.with_extension("mt.denoised.bam");
                 let iopts = denoise_indel::IndelOpts { enabled: true, ..Default::default() };
                 // `denoise_keep_vaf` is the denoiser's own keep threshold, not `vaf_threshold`.
                 match denoise::start(&mt_output, &denoised, &reference_path, &data_type, denoise_keep_vaf, &iopts, None) {
                     Ok(()) => build_bam = denoised,
-                    Err(e) => eprintln!("Warning: denoise failed ({e:#}); falling back to raw mt BAM."),
+                    Err(e) => {
+                        // A raw graph must retain SNV permutation testing.
+                        call_type = "ont-r10";
+                        eprintln!("Warning: denoise failed ({e:#}); using raw mt BAM and ont-r10 calling.");
+                    }
                 }
             }
 
@@ -629,18 +703,21 @@ fn main() {
                 &vcf_output,
                 &sample_id,
                 vaf_threshold,
-                &data_type,
+                call_type,
                 p_value_threshold,
                 frequency_threshold,
                 // Raw mt BAM, not build_bam (denoise turns uncertain ALTs into REF).
                 Some(&mt_output),
                 strand_bias_threshold,
+                snv_min_base_quality,
                 indel_false_threshold,
                 permutation_frequency_threshold,
                 permutation_rounds,
                 left_align,
-                no_linkage_rescue,
+                linkage_rescue,
                 indel_linked_min_hf,
+                flag_second_haplotype,
+                report_second_haplotype,
             );
             let methyl_output = output_prefix.with_extension("bed");
             methyl::start(&graph_output, &mt_output, &methyl_output, threshold_methylation_prob, false);
@@ -724,13 +801,23 @@ fn main() {
             frequency_threshold,
             bam,
             strand_bias_threshold,
+            snv_min_base_quality,
             indel_false_threshold,
             permutation_frequency_threshold,
             permutation_rounds,
             no_left_align,
+            linkage_rescue,
+            no_linkage_rescue,
             indel_linked_min_hf,
+            flag_second_haplotype,
+            report_second_haplotype,
         } => {
+            if bam.is_none() && snv_min_base_quality.unwrap_or(0) > 0 {
+                eprintln!("--snv-min-base-quality requires --bam for a positive cutoff");
+                std::process::exit(2);
+            }
             let left_align = !no_left_align;
+            let linkage_rescue = call::resolve_linkage_rescue(&data_type, linkage_rescue, no_linkage_rescue);
             let (p_value_threshold, frequency_threshold, permutation_frequency_threshold) =
                 call::resolve_thresholds(&data_type, p_value_threshold, frequency_threshold, permutation_frequency_threshold);
             let indel_false_threshold = call::resolve_indel_false_threshold(&data_type, indel_false_threshold);
@@ -748,12 +835,15 @@ fn main() {
                 frequency_threshold,
                 bam.as_deref(),
                 strand_bias_threshold,
+                snv_min_base_quality,
                 indel_false_threshold,
                 permutation_frequency_threshold,
                 permutation_rounds,
                 left_align,
-                false,
+                linkage_rescue,
                 indel_linked_min_hf,
+                flag_second_haplotype,
+                report_second_haplotype,
             );
         }
 
@@ -826,6 +916,9 @@ fn main() {
         Commands::Lineage {
             matrix_file,
             vcf_file,
+            sample_names,
+            no_downsample,
+            downsample_seed,
             min_hf,
             max_hf,
             data_type,
@@ -834,15 +927,24 @@ fn main() {
             hp_fp_rate,
             hp_fn_rate,
             collapse_hp,
+            include_non_snvs,
             mcmc_iterations,
             mcmc_chains,
             debug,
             output_prefix,
         } => {
-            let matrix_file = matrix_file.to_str().expect("matrix-file path is not valid UTF-8");
-            let vcf_file = vcf_file
-                .as_deref()
-                .map(|p| p.to_str().expect("vcf-file path is not valid UTF-8"));
+            if min_hf >= max_hf {
+                eprintln!("Error running lineage analysis: --min-hf ({min_hf}) must be below --max-hf ({max_hf})");
+                std::process::exit(2);
+            }
+            let matrix_files: Vec<&str> = matrix_file
+                .iter()
+                .map(|p| p.to_str().expect("matrix-file path is not valid UTF-8"))
+                .collect();
+            let vcf_files: Vec<&str> = vcf_file
+                .iter()
+                .map(|p| p.to_str().expect("vcf-file path is not valid UTF-8"))
+                .collect();
             let (fp_rate, fn_rate) =
                 lineage::resolve_error_rates(&data_type, fp_rate, fn_rate);
             let hp_rates = lineage::resolve_hp_rates(fp_rate, fn_rate, hp_fp_rate, hp_fn_rate);
@@ -852,20 +954,47 @@ fn main() {
             } else {
                 &[]
             };
-            if let Err(e) = lineage::start(
-                matrix_file,
-                vcf_file,
-                min_hf,
-                max_hf,
-                fp_rate,
-                fn_rate,
-                hp_rates,
-                tracts,
-                mcmc_iterations,
-                mcmc_chains,
-                debug,
-                &output_prefix,
-            ) {
+            let result = if matrix_files.len() == 1 {
+                if vcf_files.len() > 1 {
+                    eprintln!("Error running lineage analysis: {} VCFs given for one matrix", vcf_files.len());
+                    std::process::exit(2);
+                }
+                // A single sample keeps its read names; --sample-names and downsampling do not apply.
+                lineage::start(
+                    matrix_files[0],
+                    vcf_files.first().copied(),
+                    min_hf,
+                    max_hf,
+                    fp_rate,
+                    fn_rate,
+                    hp_rates,
+                    tracts,
+                    include_non_snvs,
+                    mcmc_iterations,
+                    mcmc_chains,
+                    debug,
+                    &output_prefix,
+                )
+            } else {
+                lineage::start_multi(
+                    &matrix_files,
+                    &vcf_files,
+                    &sample_names,
+                    (!no_downsample).then_some(downsample_seed),
+                    min_hf,
+                    max_hf,
+                    fp_rate,
+                    fn_rate,
+                    hp_rates,
+                    tracts,
+                    include_non_snvs,
+                    mcmc_iterations,
+                    mcmc_chains,
+                    debug,
+                    &output_prefix,
+                )
+            };
+            if let Err(e) = result {
                 eprintln!("Error running lineage analysis: {:#}", e);
                 std::process::exit(1);
             }
@@ -881,13 +1010,65 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn linkage_rescue_defaults_on_for_ont_only() {
+        for (platform, default) in [("pacbio", false), ("ont-r9", true), ("ont-r10", true), ("ont-denoised", true)] {
+            for mut args in [
+                vec!["Himito", "call", "--graphfile", "a.gfa", "--reference-fasta", "r.fa",
+                     "--sample-id", "s", "--output-file", "o.vcf", "-d", platform],
+                vec!["Himito", "quick-start", "--input-bam", "a.bam", "--reference-path", "r.fa",
+                     "--sample-id", "s", "--output-prefix", "o", "-d", platform],
+            ] {
+                let enabled = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+                    Commands::Call { data_type, linkage_rescue, no_linkage_rescue, .. }
+                    | Commands::QuickStart { data_type, linkage_rescue, no_linkage_rescue, .. } =>
+                        call::resolve_linkage_rescue(&data_type, linkage_rescue, no_linkage_rescue),
+                    _ => unreachable!(),
+                };
+                if args[1] == "call" {
+                    // The explicit opt-in needs a BAM to rescue from.
+                    args.push("--linkage-rescue");
+                    assert!(Cli::try_parse_from(&args).is_err());
+                    args.pop();
+                    args.extend(["--bam", "a.bam"]);
+                }
+                assert_eq!(enabled(&args), default, "{platform}");
+                args.push("--no-linkage-rescue");
+                assert!(!enabled(&args), "{platform}");
+                args.push("--linkage-rescue");
+                assert!(Cli::try_parse_from(&args).is_err());
+                args.remove(args.len() - 2);
+                assert!(enabled(&args), "{platform}");
+            }
+        }
+    }
+
+    #[test]
     fn value_parsers_enforce_ranges() {
         for (v, ok) in [("0", false), ("1e-9", true), ("1", true), ("1.5", false), ("NaN", false)] {
             assert_eq!(parse_protect_vaf(v).is_ok(), ok, "{v}");
         }
+        for (v, ok) in [("0", true), ("0.5", true), ("0.51", false), ("-0.1", false), ("NaN", false)] {
+            assert_eq!(parse_error_rate(v).is_ok(), ok, "{v}");
+        }
+        for (v, ok) in [("0", true), ("1", true), ("1.01", false), ("-0.1", false), ("NaN", false)] {
+            assert_eq!(parse_fraction(v).is_ok(), ok, "{v}");
+        }
         for (v, ok) in [("0", false), ("1", true), ("-1", false), ("x", false)] {
             assert_eq!(parse_positive(v).is_ok(), ok, "{v}");
         }
+    }
+
+    #[test]
+    fn lineage_defaults_to_snvs_and_requires_explicit_non_snv_collapse() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["Himito", "lineage", "-m", "matrix.csv", "-o", "out"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        assert!(matches!(parse(&[]).unwrap().command, Commands::Lineage { include_non_snvs: false, .. }));
+        assert!(matches!(parse(&["--include-non-snvs"]).unwrap().command, Commands::Lineage { include_non_snvs: true, .. }));
+        assert!(parse(&["--collapse-hp"]).is_err());
+        assert!(parse(&["--include-non-snvs", "--collapse-hp"]).is_ok());
     }
 
     /// docs/cli/ holds the `-h` and `--help` text of the commands that hide advanced options from `-h`.

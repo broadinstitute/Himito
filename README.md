@@ -70,7 +70,11 @@ indel spellings. See [call variants from graph](#call-variants-from-graph-defaul
 ```
 
 ### Update: Denoise ONT reads before graph construction
-For ONT R9 and R10 data, we recommend running Himito denoise to correct ONT reads in a BAM before graph construction. Denoising is a per-base model: it removes the *random* ONT error it can see, but leaves *systematic* error, which carries high base qualities, untouched. `ont-denoised` therefore keeps the ONT thresholds and the permutation co-occurrence test on SNPs (unlike `pacbio`, which exempts SNPs), and additionally makes the strand-bias filter **drop** strand-skewed low-VAF SNPs instead of only tagging them `FILTER=Strand_bias`. A call that is still strand-skewed after denoising has survived a filter designed to catch exactly that artifact, so it is discarded.
+For ONT R9 and R10 data, we recommend denoising reads before graph construction. With `-d ont-denoised`, Himito skips permutation testing for SNVs and still tests eligible indels. SNVs remain available as co-occurrence partners for indels. The caller still checks allele count, frequency and strand bias. With a BAM, it drops strand-biased SNVs below 10% heteroplasmy. Use this preset only for graphs built from denoised reads.
+
+With `-d ont-denoised`, `quick-start` and `call --bam` use Q20 or higher bases from the original BAM to recount SNVs after graph filtering. Use `--snv-min-base-quality 30` for Q30 or `--snv-min-base-quality 0` for graph counts. PacBio and raw ONT retain graph counts by default. Without a BAM, `call` uses graph counts and rejects explicit positive cutoffs.
+
+The recount updates SNV DP, AD and HF, and reapplies the configured HF floor (1% by default for ONT). Only aligned A/C/G/T bases with known qualifying quality contribute. If the BAM has no base qualities, or the reference name is not one of its contigs, Himito prints a warning and keeps graph counts. Graph discovery, indel counts and per-read genotype scoring are unchanged. The graph allele-count threshold applies before recounting. A high cutoff can reduce sensitivity at low coverage.
 
 ```
 ./target/release/Himito denoise -i <mt_output_bam> -r <NC_012920.1.fasta> -d <ont-r10/ont-r9> -o <denoised_bam> 
@@ -98,9 +102,24 @@ msbwt2-build -o sr_msbwt.npy <srWGS.chrM.fasta.gz>
 ./target/release/Himito call -g <output.gfa> -r <NC_012920.1.fasta> -s <sampleid> -d <data_type> -o <output.vcf> -b <raw_mt.bam>
 ```
 
-`-b/--bam` takes the raw (pre-denoise) BAM of the same reads. It drives the strand-bias
-filter, ONT linkage rescue and `<output>.matrix.csv`. `--input-bam` is accepted as an alias.
-Without `-b`, the matrix comes from the graph and the strand filter and linkage rescue are off.
+`-b/--bam` takes the raw (pre-denoise) BAM of the same reads. `--input-bam` is accepted as an alias.
+ONT and PacBio use graph ALT counts, depth and read genotypes for calling,
+permutation filtering and `<output>.raw_matrix.csv`. The BAM supplies strand
+information and a targeted recheck of strand-flagged indels. After permutation
+filtering, Himito re-genotypes retained sites and any linkage candidates
+from the BAM. It rechecks linkage before writing `<output>.matrix.csv` (PASS records)
+and `<output>.evidence_matrix.csv` (every record).
+Linkage rescue of low-frequency SNVs is on by default for the ONT data types
+(`call` needs `--bam` for it) and off for PacBio. `--linkage-rescue` turns it on
+for PacBio and `--no-linkage-rescue` turns it off for ONT. If a sample may be
+contaminated, rescue also recovers the contaminant's alleles; add
+`--flag-second-haplotype` or `--no-linkage-rescue` in that case.
+The VCF INFO flag `LINKAGE_RESCUED` marks SNVs added or promoted to PASS by
+rescue. `LINK` records the partner allele and log10 p-value.
+Ambiguous BAM genotypes are missing. VCF counts can therefore differ
+from counts in the final matrix.
+Without a BAM, both matrices come from the graph and BAM-based filters and
+linkage rescue are unavailable.
 The strand-bias action, permutation mode and genotyping gates are set by the data type.
 
 Indels are left-aligned against the reference by default, the way `bcftools norm`
@@ -135,7 +154,11 @@ Himito includes a new function for inferring mitochondrial mutation history from
 
 Given a Himito read–variant matrix (`<prefix>.matrix.csv` from `call`) and the corresponding VCF, the `lineage` command filters to informative heteroplasmic sites, deduplicates reads into haplotypes, and runs an MCMC search over mutation trees and identify a ML tree (algorithm adapted from SCITE, Kuipers J et al. Single-cell sequencing data reveals widespread recurrence and loss of mutational hits in the life histories of tumorus. Genome Research 2017; 27:1885-1894.). The initial tree is a Neighbor–Joining tree constructed from reads instead of a random tree though. Sequencing errors are modeled with false-positive and false-negative rates preset by `-d` (pacbio 0.005 / 0.05, ONT 0.005 / 0.02) and set with `--fp-rate` / `--fn-rate`. 
 
-Outputs include a mutation tree, read-level lineage Newick tree, the cleaned read–variant matrix `<prefix>.cleaned_matrix_all_variants.csv`, the variant co-occurrence table `variant_cooccurrence.tsv`, and haplotype maps. The raw co-occurrence table and `raw_haplotype_map.tsv` are written only with `--debug`.
+By default, lineage inference uses heteroplasmic SNVs with HF in `[0.01, 0.95)`. Add `--include-non-snvs` to search over indels and other alleles; `--collapse-hp` additionally merges equivalent homopolymer tract spellings and requires `--include-non-snvs`. All cleaned read haplotypes, including singletons, appear in the haplotype map and lineage tree. The three-read threshold applies only to raw haplotypes used for the optional NJ seed and its diagnostics.
+
+The exported cleaned matrix also includes homoplasmic alleles (HF ≥ 0.95) as all-`1` rows. With a VCF, these are PASS alleles from the VCF, including alleles absent from the input matrix. Without a VCF, they are inferred from covered matrix calls with at least two ALT calls. The homoplasmy cutoff is independent of `--max-hf`. These rows annotate the sample and do not enter the mutation tree, haplotype map or co-occurrence calculations. When no informative variants remain, the command still writes a root-only mutation tree and keeps all input reads. Non-homoplasmic input rows are exported as all-`0` placeholders in that case; the zeros indicate that no genotype was inferred.
+
+The imputed read–variant matrix `<prefix>.cleaned_matrix_all_variants.csv` contains only SNVs and uses PASS records when a VCF is supplied. With `--include-non-snvs`, `<prefix>.cleaned_matrix_including_non_snvs.csv` also records the alleles used for the experimental tree.
 
 ```
 ./target/release/Himito lineage -m <prefix>.matrix.csv \
@@ -145,11 +168,17 @@ Outputs include a mutation tree, read-level lineage Newick tree, the cleaned rea
                                  --max-hf 0.95
 ```
 
-Key outputs: `<output_prefix>.mutation_tree.tsv`, `<output_prefix>.read_lineage.nwk`, `<output_prefix>.cleaned_matrix_all_variants.csv`, `<output_prefix>.variant_cooccurrence.tsv`, `<output_prefix>.cleaned_haplotype_map.tsv`. `--debug` also writes `<output_prefix>.raw_haplotype_map.tsv` and `<output_prefix>.raw_variant_cooccurrence.tsv`.
+For `--collapse-hp` or several samples, pass `<prefix>.evidence_matrix.csv` instead, with the VCF.
 
-`lineage` shows `-m -v -d -o --min-hf --max-hf` in `-h`; the error-rate, MCMC and `--debug`
+Outputs include the mutation tree, the read-level Newick tree, and `<output_prefix>.cleaned_haplotype_map.tsv`. This map replaces the separate molecule summary. Each row gives `haplotype_id`, `n_mutations`, `n_reads`, comma-separated supporting read names (`read_name`), and comma-separated `variants` in matrix order. An ancestral haplotype has an empty variant list. A synthetic `Hroot` has zero reads. `<output_prefix>.raw_variant_cooccurrence.tsv` uses pre-imputation genotypes for reads callable at both sites. `<output_prefix>.variant_cooccurrence.tsv` uses imputed genotypes for the same variant pairs. `--debug` also writes `<output_prefix>.raw_haplotype_map.tsv`.
+
+Three diagnostic files are always written:
+
+- `<output_prefix>.imputation_summary.json`: final log likelihood, configured global and effective per-variant error rates, and counts of observed REF/ALT changes and missing-call fills. Changes are reported separately for SCITE, homoplasmic annotations, and zero placeholders. VCF-only rows are counted separately from missing cells in existing rows. SCITE rows are compared to the pre-search matrix (after tract collapse when enabled); annotation rows use the original matrix when available. These are comparisons to observed calls, not accuracy estimates.
+- `<output_prefix>.four_gamete_violations.tsv`: pairs with all four gametes among the raw haplotypes eligible for NJ. Missing calls are ignored.
+- `<output_prefix>.tree_comparison.tsv`: the number and fraction of mutations whose parent changed between the NJ-derived mutation seed and the final tree, plus their log likelihoods and gain. When NJ is unavailable, the distance and seed likelihood are `NA`.
+
+`lineage` shows `-m -v -d -o --min-hf --max-hf --include-non-snvs` in `-h`; the error-rate, MCMC and `--debug`
 options are listed by `--help`.
 
-To Do: 
-1. add four gamete test
-2. Add posteriors, convergence and confidence metrics
+To Do: add posteriors, convergence and confidence metrics.

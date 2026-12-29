@@ -138,9 +138,20 @@ Required Parameters:
 - -o, --output-file <FILE>: Output VCF file
 
 Optional:
-- -b, --bam <FILE>: raw (pre-denoise) BAM of the same reads. It drives the strand-bias filter,
-  ONT linkage rescue and `<output>.matrix.csv`. `--input-bam` is an alias. Without it the matrix
-  comes from the graph and the strand filter and linkage rescue are off.
+- -b, --bam <FILE>: raw (pre-denoise) BAM of the same reads. Both platforms use graph
+  counts and depth for calling and graph genotypes for permutation filtering. The BAM
+  supplies strand information, a recheck of strand-flagged indels, optional linkage rescue
+  and final read genotypes. `--input-bam` is an alias. Without a BAM, both matrices
+  use graph genotypes.
+- Linkage rescue of low-frequency SNVs runs in `call` and `quick-start`. It is on by
+  default for the ONT data types and off for PacBio. `--linkage-rescue` turns it on
+  for PacBio and `--no-linkage-rescue` turns it off for ONT. `call` rescues only
+  with `--bam`. Rescue also recovers the linked alleles of a contaminating
+  haplotype; see `--flag-second-haplotype`. Himito rechecks each pair using molecules
+  with callable genotypes at both sites. The VCF INFO flag `LINKAGE_RESCUED`
+  marks newly added SNVs and filtered graph SNVs promoted to PASS. Both carry
+  `LINK` with the partner allele and log10 hypergeometric p-value. SNVs that
+  already passed remain unmarked.
 
 Advanced options are hidden from `-h` and listed by `--help`: `-k`, `-m`, `-v`, `-p`, `-f`,
 `--strand-bias-threshold`, `--indel-false-threshold`, `--permutation-frequency-threshold`,
@@ -148,12 +159,88 @@ Advanced options are hidden from `-h` and listed by `--help`: `-k`, `-m`, `-v`, 
 `quick-start` and `lineage` is in [`docs/cli/`](cli/).
 
 The strand-bias action, permutation mode and genotyping gates are set by the data-type preset.
+For `ont-denoised`, SNVs skip permutation testing but remain co-occurrence partners for eligible indels. Allele-count, frequency and strand-bias filters still apply. The `ont-r9` and `ont-r10` presets retain SNV permutation testing. Use `call -d ont-denoised` only with a graph built from denoised reads. If denoising fails in `quick-start`, Himito falls back to the raw BAM and the `ont-r10` calling preset.
+
+### Second haplotype (contamination or mixture)
+
+With `--flag-second-haplotype`, Himito looks for reads that are not the sample's own mtDNA:
+reads of another haplotype (REF at the sample's own variants, sharing a linked set of other
+variants) and single reads that revert the sample's homoplasmic variants at four or more
+separated sites. If any are found, every haplotype is called again on its own reads.
+
+The usual outputs (`.vcf`, `.matrix.csv`, `.evidence_matrix.csv`, `.raw_matrix.csv`) then
+describe the sample's own reads only, so AD, DP and HF are not diluted by the foreign reads.
+Each foreign haplotype gets its own `.hapN.vcf` and `.hapN.matrix.csv` (N = 2, 3, …, at most
+eight), which `lineage` takes like any other pair. Every VCF of a split sample carries a header
+line `##HimitoHaplotype=index=N;of=M;reads=R;total=T`, and `.read_assignment.tsv` lists the
+haplotype of each read.
+
+Himito warns when 40% or more of the reads are foreign, because which haplotype is the
+sample's own is then uncertain, and when eight foreign haplotypes were found.
+
+`--report-second-haplotype` only reports: every read is kept, and the foreign variants are
+labelled FILTER `Second_haplotype`.
+
+The assembly (`.fasta`) and methylation (`.bed`) outputs of `quick-start` still use all reads.
+
+With `-d ont-denoised`, `quick-start` and `call --bam` use Q20 or higher bases from the original BAM to recount SNVs after graph filtering. Use `--snv-min-base-quality 30` for Q30 or `--snv-min-base-quality 0` for graph counts. PacBio and raw ONT retain graph counts by default. Without a BAM, `call` uses graph counts and rejects explicit positive cutoffs.
+
+The recount updates SNV DP, AD and HF, and reapplies the configured HF floor (1% by default for ONT). Only aligned A/C/G/T bases with known qualifying quality contribute. If the BAM has no base qualities, or the reference name is not one of its contigs, Himito prints a warning and keeps graph counts. Graph discovery, indel counts and per-read genotype scoring are unchanged. The graph allele-count threshold applies before recounting. A high cutoff can reduce sensitivity at low coverage.
 
 Example:
 
 ```
 ./target/release/Himito call -g HG002_mt.gfa -r rCRS.fasta -s HG002 -d pacbio -o HG002_variants.vcf
 ```
+
+### lineage - Lineage Tree
+
+Infers a mutation tree and a read-level lineage tree from the read x variant matrix of `call`
+or `quick-start`. By default the tree uses heteroplasmic SNVs with HF in
+`[--min-hf, min(--max-hf, 0.95))`. The README describes the outputs; the full option list is in
+[`docs/cli/`](cli/).
+
+```
+./target/release/Himito lineage -m HG002.matrix.csv -v HG002.vcf -o HG002 -d pacbio
+```
+
+#### Joint tree of several samples
+
+Give one matrix per sample to place the reads of several samples (a trio, tissues of one
+donor, time points) on one tree:
+
+```
+./target/release/Himito lineage -m child.evidence_matrix.csv mother.evidence_matrix.csv \
+                                 -v child.vcf mother.vcf \
+                                 -s child mother \
+                                 -o family -d pacbio
+```
+
+- `-m`: one matrix per sample. Use `<prefix>.evidence_matrix.csv` with the VCF, so that a
+  sample keeps its own calls at an allele that passes only in another sample.
+- `-s, --sample-names`: required, one unique name per matrix, in the same order. Reads are
+  renamed `<sample>:<read>` in every output.
+- `-v`: optional. Give either none or one VCF per matrix, in the same order. Each sample then
+  contributes only its PASS alleles. Without VCFs every matrix row is contributed.
+- `-d` and the error rates apply to all samples, so combine samples of one data type.
+
+How the samples are combined:
+
+1. **Downsampling.** Each sample is randomly downsampled to the read count of the smallest
+   sample, so that a deep sample does not dominate the heteroplasmy estimates.
+   `--downsample-seed` (default 42) makes this reproducible; `--no-downsample` keeps every read.
+2. **Merging.** The merged matrix has one row per allele contributed by any sample. Where a
+   sample has no row for an allele, a read is set to reference if the sample's nearest rows on
+   both sides cover that read, and left missing otherwise.
+3. **Heteroplasmy.** HF is recomputed on the merged matrix; the HF values of the VCFs are not
+   used. An allele that is homoplasmic in one sample and absent from another is therefore
+   heteroplasmic in the joint analysis and becomes a tree mutation separating the samples.
+
+The merged input is written to `<output_prefix>.merged.matrix.csv`. All other outputs are the
+same as for one sample.
+
+With a single matrix, `--sample-names`, `--no-downsample` and `--downsample-seed` have no
+effect and read names are left unchanged.
 
 ### asm - Primary Assembly Extraction
 Extracts the major haplotype sequence from the mitochondrial graph.
@@ -348,11 +435,15 @@ Many outputs share the same basename you pass with `-o` / `--output-prefix` (`qu
 | `.mt.bam`, `.numts.bam` | Mitochondrial and NUMT-partitioned reads (`filter` / `quick-start`) |
 | `.gfa` | Sequence graph (`build` / `quick-start`; methylation step may update annotated graph) |
 | `.fasta` | Major-haplotype assembly (`asm` / `quick-start`) |
-| `.vcf` | Variant calls after graph-based calling and permutation filtering (`call` / `quick-start`) |
+| `.vcf` | Variant calls from graph-discovered candidates after genotyping and permutation filtering (`call` / `quick-start`) |
 | `.bed` | Methylation summary (`methyl` / `quick-start`) |
-| `.raw_matrix.csv`, `.matrix.csv` | Per-read variant support matrices written next to the VCF basename (`call` / `quick-start`) |
+| `.raw_matrix.csv` | Graph genotypes of every candidate before strand-bias and permutation filtering (`call` / `quick-start`) |
+| `.matrix.csv` | Read × variant matrix of the PASS records of the VCF (`call` / `quick-start`) |
+| `.evidence_matrix.csv` | The same matrix with every record of the VCF, flagged ones included; for `lineage --collapse-hp` and joint trees, together with the VCF |
+| `.read_assignment.tsv` | With `--flag-second-haplotype`: the haplotype of each read (`1` the sample's own, `2`… foreign, `NA` foreign without a haplotype) |
+| `.hapN.vcf`, `.hapN.matrix.csv` | With `--flag-second-haplotype`, one pair per foreign haplotype, called on its own reads |
 
-The **matrix CSV** has header `variant`, then one column per read name. Each row is a variant identifier; cell values are non-negative counts of support in that read (see `call` in the codebase). `.raw_matrix.csv` is produced before permutation-based filtering; `.matrix.csv` matches the variants retained in the final VCF.
+The **matrix CSV** has header `variant`, then one column per read name. Each row is a variant identifier. A cell contains `1` for ALT, `0` for a callable non-ALT genotype, or is empty for a missing genotype. `.raw_matrix.csv` is produced before permutation-based filtering. `.matrix.csv` holds the PASS records of the final VCF and `.evidence_matrix.csv` all of its records. For both ONT and PacBio, `.raw_matrix.csv` contains graph genotypes. With a BAM, Himito re-genotypes sites after permutation filtering and rechecks linkage candidates against these genotypes. Counts in the final matrix can differ from the VCF counts.
 
 ### Graph Files (.gfa)
 - Contains the mitochondrial genome graph structure
@@ -439,7 +530,7 @@ chrM	750	.	A	G	.	.	DP=1825	GT:AD:HF	1:1815:0.99452055
 ```
 
 ### Binary matrix for Presence of variants in each read (.csv)
-- Rows: variant identifiers; columns: read IDs; values encode per-read support (see table above). Two files: pre- and post-permutation filter (`.raw_matrix.csv` vs `.matrix.csv`).
+- Rows: variant identifiers; columns: read IDs; values encode per-read support (see table above). Three files: before the strand-bias and permutation filters (`.raw_matrix.csv`), the PASS records of the VCF (`.matrix.csv`) and all of its records (`.evidence_matrix.csv`).
 
 Example (read matrix):
 

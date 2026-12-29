@@ -43,6 +43,7 @@ workflow Himito_quickstart {
         File methyl_bed = QuickStart.methyl_bed
         File asm = QuickStart.asm
         File read_var_mat = QuickStart.read_var_mat
+        File evidence_matrix = QuickStart.evidence_matrix
         File read_methyl_mat = QuickStart.read_methyl_mat
         File numts_bam = QuickStart.numts_bam
         File vcf = QuickStart.vcf
@@ -173,6 +174,7 @@ task QuickStart {
         File methyl_bed = "~{prefix}.bed"
         File asm = "~{prefix}.fasta"
         File read_var_mat = "~{prefix}.matrix.csv"
+        File evidence_matrix = "~{prefix}.evidence_matrix.csv"
         File read_methyl_mat = "~{prefix}.methylation_per_read.csv" 
         File numts_bam = "~{prefix}.numts.bam"
         File vcf = "~{prefix}.vcf"
@@ -185,7 +187,7 @@ task QuickStart {
         boot_disk_gb:       10,
         preemptible_tries:  2,
         max_retries:        1,
-        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/himito:dev"
+        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/himito:d76cf4a"
     }
     RuntimeAttr runtime_attr = select_first([runtime_attr_override, default_attr])
     runtime {

@@ -298,15 +298,6 @@ pub fn get_variant(
     let graph_intervals_dict = get_graph_intervals(graph, ref_length as i64);
     edgelist.sort();
     for edge in edgelist {
-        let allele_count = graph
-            .edges
-            .get(edge)
-            .and_then(|e| e.get("reads"))
-            .map_or(Vec::new(), |reads| {
-                reads.as_array().unwrap_or(&Vec::new()).to_vec()
-            })
-            .len();
-
         let cigar = graph
             .edges
             .get(edge)
@@ -349,12 +340,17 @@ pub fn get_variant(
                 .get("seq")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+        // Keep the reference path for sequence reconstruction, but count only sample reads.
+        let readlist: Vec<_> = graph.edges[edge]["reads"].as_array().into_iter().flatten()
+            .filter(|read| read.as_str() != Some(ref_name))
+            .cloned()
+            .collect();
         let (variants, poscounts) = get_variants_from_cigar(
             &cigar.to_string(),
             &ref_seq,
             &alt_sequence,
             refstart as usize,
-            allele_count,
+            readlist.len(),
         );
         // Align BEFORE `var` is extended and before the read records are keyed.
         let variants_circular = circuliarize_variants(variants.clone(), ref_length);
@@ -371,14 +367,6 @@ pub fn get_variant(
                 *coverage.entry(*pos - &ref_length).or_insert(0) += count;
             }
         }
-        let readlist = graph
-            .edges
-            .get(edge)
-            .and_then(|e| e.get("reads"))
-            .map_or(Vec::new(), |reads| {
-                reads.as_array().unwrap_or(&Vec::new()).to_vec()
-            });
-        
         record_variant_reads(
             &variants,
             &variants_circular,
@@ -388,6 +376,10 @@ pub fn get_variant(
             &mut read_record,
             &mut cover_record,
         );
+    }
+    // Bubble coverage also includes parallel edges traversed by the reference.
+    for reads in cover_record.values_mut() {
+        reads.remove(ref_name);
     }
     (var, coverage, read_record, cover_record)
 }
@@ -472,25 +464,15 @@ fn collapse_identical_records(variants: Vec<Variant>, ref_length: usize) -> Vec<
         .collect()
 }
 
-fn format_vcf_record(
+/// FILTER values of one record, in output order; empty means PASS.
+fn record_filters(
     variant: &Variant,
-    coverage: HashMap<usize, usize>,
+    read_depth: usize,
     indel_false_threshold: f64,
     skip_indel_artifact: bool,
-) -> String {
-    // Add AC (allele count) to INFO field
-    let read_depth = coverage.get(&variant.pos).unwrap_or(&0);
-    let allele_frequency = if *read_depth == 0 {
-        0.0
-    } else {
-        variant.allele_count as f32 / *read_depth as f32
-    };
-
-    let info = format!("DP={}", read_depth);
-    let format: String = format!("GT:AD:HF");
-    let genotype: String = format!("1");
-    let sample: String = format!("{}:{}:{}", genotype, variant.allele_count, allele_frequency);
-
+    second_haplotype: bool,
+) -> Vec<String> {
+    let allele_frequency = if read_depth == 0 { 0.0 } else { variant.allele_count as f32 / read_depth as f32 };
     let indel_len = (variant.ref_allele.len() as i32 - variant.alt_allele.len() as i32).abs();
     let is_small_indel = variant.variant_type != "SNP" && indel_len < 5;
     // Combine any upstream flag with the indel-artifact check here, rather than letting one filter suppress the other.
@@ -503,6 +485,35 @@ fn format_vcf_record(
     if is_small_indel && allele_frequency < indel_false_threshold as f32 && !skip_indel_artifact {
         filters.push("Potential_Artifact".to_string());
     }
+    if second_haplotype {
+        filters.push(SECOND_HAP_FILTER.to_string());
+    }
+    filters
+}
+
+fn format_vcf_record(
+    variant: &Variant,
+    read_depth: usize,
+    indel_false_threshold: f64,
+    skip_indel_artifact: bool,
+    rescue: Option<&LinkCall>,
+    second_haplotype: bool,
+) -> String {
+    let allele_frequency = if read_depth == 0 {
+        0.0
+    } else {
+        variant.allele_count as f32 / read_depth as f32
+    };
+
+    let mut info = format!("DP={}", read_depth);
+    if let Some(link) = rescue {
+        info.push_str(&format!(";LINKAGE_RESCUED;LINK={},{:.2}", link.partner_name, link.log10p));
+    }
+    let format: String = format!("GT:AD:HF");
+    let genotype: String = format!("1");
+    let sample: String = format!("{}:{}:{}", genotype, variant.allele_count, allele_frequency);
+
+    let filters = record_filters(variant, read_depth, indel_false_threshold, skip_indel_artifact, second_haplotype);
     let filter = if filters.is_empty() {
         "PASS".to_string()
     } else {
@@ -544,11 +555,11 @@ fn filter_vcf_record(
         if allele_count < minimal_ac + 1 {
             continue;
         }
-        let read_depth = coverage.get(&variant.pos).unwrap_or(&0);
-        let hf = if *read_depth == 0 {
+        let read_depth = coverage.get(&variant.pos).copied().unwrap_or(0);
+        let hf = if read_depth == 0 {
             0.0
         } else {
-            variant.allele_count as f32 / *read_depth as f32
+            variant.allele_count as f32 / read_depth as f32
         };
         if hf < hf_threshold as f32 {
             continue;
@@ -569,19 +580,28 @@ fn filter_vcf_record(
     filtered_var
 }
 
+#[derive(Default)]
+pub(crate) struct RescuedCalls {
+    pub(crate) added: Vec<LinkCall>,
+    // Promoted SNVs use the same counts as other graph calls, plus linkage evidence.
+    promoted: HashMap<String, LinkCall>,
+}
+
 /// Folds accepted linkage calls into the graph calls.
-pub(crate) fn merge_link_calls(variants: &[Variant], links: &[LinkCall]) -> (Vec<Variant>, Vec<LinkCall>) {
+pub(crate) fn merge_link_calls(variants: &[Variant], links: &[LinkCall]) -> (Vec<Variant>, RescuedCalls) {
     let key = |pos: usize, r: &str, a: &str| (pos, r.to_ascii_uppercase(), a.to_ascii_uppercase());
     let by_allele: HashMap<(usize, String, String), &LinkCall> = links
         .iter()
         .map(|l| (key(l.pos, &l.ref_allele, &l.alt_allele), l))
         .collect();
     let mut seen: HashSet<(usize, String, String)> = HashSet::new();
+    let mut promoted = HashMap::new();
     let mut merged = variants.to_vec();
     for v in merged.iter_mut().filter(|v| v.variant_type == "SNP") {
         let k = key(v.pos, &v.ref_allele, &v.alt_allele);
         if let Some(l) = by_allele.get(&k) {
-            if let Some(old) = v.filter.take() {
+            if let Some(old) = v.filter.take().filter(|f| !f.is_empty() && f != "PASS") {
+                promoted.insert(generate_variant_name(v), (*l).clone());
                 println!(
                     "Linkage rescue cleared FILTER {} on {} (partner {}, log10p {:.2})",
                     old,
@@ -598,7 +618,7 @@ pub(crate) fn merge_link_calls(variants: &[Variant], links: &[LinkCall]) -> (Vec
         .filter(|l| !seen.contains(&key(l.pos, &l.ref_allele, &l.alt_allele)))
         .cloned()
         .collect();
-    (merged, new_calls)
+    (merged, RescuedCalls { added: new_calls, promoted })
 }
 
 /// A rescued SNV as a matrix/genotyping `Variant`.
@@ -613,20 +633,305 @@ fn link_variant(l: &LinkCall) -> Variant {
     }
 }
 
-/// A rescued SNV record; DP/AD/HF are pileup counts.
-fn format_link_record(l: &LinkCall) -> String {
-    let hf = if l.dp == 0 { 0.0 } else { l.ac as f32 / l.dp as f32 };
-    format!(
-        "chrM\t{}\t.\t{}\t{}\t.\tPASS\tDP={};LINK={},{:.2}\tGT:AD:HF\t1:{}:{}",
-        l.pos + 1,
-        l.ref_allele,
-        l.alt_allele,
-        l.dp,
-        l.partner_name,
-        l.log10p,
-        l.ac,
-        hf
-    )
+fn format_link_record(l: &LinkCall, second_hap: &HashSet<String>) -> String {
+    let v = link_variant(l);
+    let flagged = second_hap.contains(&generate_variant_name(&v));
+    format_vcf_record(&v, l.dp as usize, 0.0, false, Some(l), flagged)
+}
+
+// ---- Second haplotype (contamination or mixture) ----
+
+/// VCF FILTER of variants carried by the reads of a second mtDNA haplotype.
+pub const SECOND_HAP_FILTER: &str = "Second_haplotype";
+/// Linked, well-separated SNV sites at which a second haplotype must differ from the sample's own.
+const SECOND_HAP_MIN_SITES: usize = 4;
+/// Of those, sites where the sample's own allele is the variant and the second haplotype is REF.
+const SECOND_HAP_MIN_REF_SITES: usize = 2;
+/// Reads that must carry the second haplotype.
+const SECOND_HAP_MIN_READS: usize = 3;
+/// Two sites are linked when the same reads carry the non-consensus allele at both (Jaccard).
+const SECOND_HAP_LINK_JACCARD: f64 = 0.8;
+/// Linked sites closer than this count as one locus.
+const SECOND_HAP_MIN_SPACING: usize = 50;
+/// A read is assigned when it carries this fraction of the covered block sites; a variant when
+/// this fraction of its alt reads are assigned reads.
+const SECOND_HAP_FRAC: f64 = 0.8;
+const SECOND_HAP_MIN_COVER: usize = 10;
+/// Foreign haplotypes are peeled off one round at a time.
+const SECOND_HAP_MAX_ROUNDS: usize = 8;
+/// From this foreign read fraction on, which haplotype is the sample's own is not reliable.
+const SECOND_HAP_AMBIGUOUS_FRAC: f64 = 0.4;
+/// A read is foreign without a haplotype of its own when it is REF at this many separated
+/// backbone sites, and at this share of the backbone sites it covers.
+const FOREIGN_MIN_REF_LOCI: usize = 4;
+const FOREIGN_MIN_REF_FRAC: f64 = 0.3;
+/// SNVs the remaining reads carry at this frequency form the sample's own backbone.
+const BACKBONE_MIN_HF: f64 = 0.95;
+
+/// Reads that are not the sample's own mtDNA, and the variants they carry.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct SecondHaplotype {
+    /// Reads assigned to a foreign haplotype (all haplotypes together).
+    pub reads: HashSet<String>,
+    /// Variants whose alt allele sits on those reads.
+    pub variants: HashSet<String>,
+    /// Read -> its foreign haplotype: 2 for the first one found, 3 for the next. 1 is the sample's own.
+    pub haplotype_of: HashMap<String, usize>,
+    /// Foreign reads that belong to no detected haplotype.
+    pub unclustered: HashSet<String>,
+}
+
+impl SecondHaplotype {
+    /// Every read that is not the sample's own.
+    pub fn excluded(&self) -> HashSet<String> {
+        self.reads.union(&self.unclustered).cloned().collect()
+    }
+
+    /// Number of foreign haplotypes found.
+    pub fn n_foreign(&self) -> usize {
+        self.haplotype_of.values().copied().max().map_or(0, |h| h - 1)
+    }
+}
+
+/// Find a second haplotype in a variant x read matrix (NaN missing, 0 REF, 1 ALT).
+///
+/// The sample's own haplotype is the consensus: ALT where an SNV has HF >= 0.5, REF elsewhere.
+/// Reads of a second haplotype are REF at the sample's own (homoplasmic) variants and carry
+/// variants of their own, and all of those differences sit on the same reads. So the
+/// non-consensus alleles are grouped by the reads that carry them, and a group is a second
+/// haplotype when it spans `SECOND_HAP_MIN_SITES` separated sites, `SECOND_HAP_MIN_REF_SITES`
+/// of them reversions of the sample's own variants to REF. A lineage that arose inside the
+/// sample keeps every homoplasmic variant, so it has no such reversions.
+///
+/// With several foreign haplotypes, one that is close to the sample's own shares part of those
+/// variants and is hidden behind the others, so the search repeats on the reads that are left
+/// until no further haplotype is found.
+pub(crate) fn detect_second_haplotype(
+    matrix: &Array2<f64>,
+    variants: &[Variant],
+    reads: &[String],
+    ref_name: &str,
+) -> SecondHaplotype {
+    // Column -> number of the foreign haplotype it was assigned to.
+    let mut cols: HashMap<usize, usize> = HashMap::new();
+    for round in 0..SECOND_HAP_MAX_ROUNDS {
+        let left: Vec<usize> = (0..reads.len()).filter(|c| !cols.contains_key(c)).collect();
+        let sub = matrix.select(Axis(1), &left);
+        let names: Vec<String> = left.iter().map(|&c| reads[c].clone()).collect();
+        let found = second_haplotype_round(&sub, variants, &names, ref_name);
+        if found.is_empty() {
+            break;
+        }
+        cols.extend(found.into_iter().map(|c| (left[c], round + 2)));
+    }
+    let taken: HashSet<usize> = cols.keys().copied().collect();
+    let loose = unclustered_foreign(matrix, variants, reads, ref_name, &taken);
+    if cols.is_empty() && loose.is_empty() {
+        return SecondHaplotype::default();
+    }
+
+    // Any variant (indels included) whose alt allele sits on the assigned reads.
+    let mut flagged = HashSet::new();
+    for (row, v) in variants.iter().enumerate() {
+        let alt: Vec<usize> = matrix.row(row).iter().enumerate().filter(|(_, x)| **x == 1.0).map(|(c, _)| c).collect();
+        let on_second = alt.iter().filter(|c| cols.contains_key(c)).count();
+        if alt.len() >= 2 && on_second as f64 >= SECOND_HAP_FRAC * alt.len() as f64 {
+            flagged.insert(generate_variant_name(v));
+        }
+    }
+    SecondHaplotype {
+        reads: cols.keys().map(|&c| reads[c].clone()).collect(),
+        variants: flagged,
+        haplotype_of: cols.iter().map(|(&c, &h)| (reads[c].clone(), h)).collect(),
+        unclustered: loose.into_iter().map(|c| reads[c].clone()).collect(),
+    }
+}
+
+/// One round: the columns of `matrix` that belong to a haplotype other than the consensus of its reads.
+fn second_haplotype_round(
+    matrix: &Array2<f64>,
+    variants: &[Variant],
+    reads: &[String],
+    ref_name: &str,
+) -> HashSet<usize> {
+    // Candidate rows: SNVs with enough coverage and enough reads carrying the non-consensus allele.
+    struct Site { row: usize, pos: usize, own_is_alt: bool, minor: Vec<usize> }
+    let mut sites: Vec<Site> = Vec::new();
+    for (row, v) in variants.iter().enumerate() {
+        if v.variant_type != "SNP" || !is_snp_variant(v) {
+            continue;
+        }
+        let vals = matrix.row(row);
+        let alt = vals.iter().filter(|x| **x == 1.0).count();
+        let cover = vals.iter().filter(|x| !x.is_nan()).count();
+        if cover < SECOND_HAP_MIN_COVER {
+            continue;
+        }
+        let own_is_alt = alt * 2 >= cover;
+        let want = if own_is_alt { 0.0 } else { 1.0 };
+        let minor: Vec<usize> = vals.iter().enumerate()
+            .filter(|(c, x)| **x == want && reads[*c] != ref_name)
+            .map(|(c, _)| c)
+            .collect();
+        if minor.len() >= SECOND_HAP_MIN_READS {
+            sites.push(Site { row, pos: v.pos, own_is_alt, minor });
+        }
+    }
+    let n = sites.len();
+    if n < SECOND_HAP_MIN_SITES {
+        return HashSet::new();
+    }
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for a in 0..n {
+        let set_a: HashSet<usize> = sites[a].minor.iter().copied().collect();
+        for b in (a + 1)..n {
+            let both = sites[b].minor.iter().filter(|c| set_a.contains(c)).count();
+            if both < SECOND_HAP_MIN_READS {
+                continue;
+            }
+            // Carriers of one site that cover the other without carrying its non-consensus allele.
+            let only_a = sites[a].minor.iter().filter(|&&c| !matrix[[sites[b].row, c]].is_nan()).count() - both;
+            let only_b = sites[b].minor.iter().filter(|&&c| !matrix[[sites[a].row, c]].is_nan()).count() - both;
+            if both as f64 / (both + only_a + only_b) as f64 >= SECOND_HAP_LINK_JACCARD {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                parent[ra] = rb;
+            }
+        }
+    }
+    let mut blocks: HashMap<usize, Vec<usize>> = HashMap::new();
+    for a in 0..n {
+        let root = find(&mut parent, a);
+        blocks.entry(root).or_default().push(a);
+    }
+
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for block in blocks.values() {
+        let mut pos: Vec<usize> = block.iter().map(|&a| sites[a].pos).collect();
+        pos.sort_unstable();
+        let mut loci = 0;
+        let mut last: Option<usize> = None;
+        for p in pos {
+            if last.map_or(true, |l| p - l >= SECOND_HAP_MIN_SPACING) {
+                loci += 1;
+                last = Some(p);
+            }
+        }
+        let reversions = block.iter().filter(|&&a| sites[a].own_is_alt).count();
+        if loci < SECOND_HAP_MIN_SITES || reversions < SECOND_HAP_MIN_REF_SITES {
+            continue;
+        }
+        let mut carried: HashMap<usize, usize> = HashMap::new();
+        for &a in block {
+            for &c in &sites[a].minor {
+                *carried.entry(c).or_default() += 1;
+            }
+        }
+        let members: Vec<usize> = carried.into_iter()
+            .filter(|&(c, k)| {
+                let covered = block.iter().filter(|&&a| !matrix[[sites[a].row, c]].is_nan()).count();
+                k >= 2 && k as f64 >= SECOND_HAP_FRAC * covered as f64
+            })
+            .map(|(c, _)| c)
+            .collect();
+        if members.len() >= SECOND_HAP_MIN_READS {
+            groups.push(members);
+        }
+    }
+    // Near an even split the consensus flips between the two haplotypes and both form a group:
+    // the larger one is the sample's own; on a tie, the one holding the lowest column.
+    for g in &mut groups {
+        g.sort_unstable();
+    }
+    groups.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let total: HashSet<usize> = groups.iter().flatten().copied().collect();
+    let skip = if total.len() * 2 > reads.len() { 1 } else { 0 };
+    groups.iter().skip(skip).flatten().copied().collect()
+}
+
+/// Columns that are not the sample's own mtDNA although they join no foreign haplotype.
+///
+/// A lineage that arose inside the sample keeps every homoplasmic variant, so a read that is REF
+/// at several separated backbone sites comes from elsewhere (another individual, a NUMT), even
+/// when it is the only such read. `taken` are the columns already assigned to a foreign haplotype.
+fn unclustered_foreign(
+    matrix: &Array2<f64>,
+    variants: &[Variant],
+    reads: &[String],
+    ref_name: &str,
+    taken: &HashSet<usize>,
+) -> HashSet<usize> {
+    let left: Vec<usize> = (0..reads.len()).filter(|c| !taken.contains(c) && reads[*c] != ref_name).collect();
+    let mut backbone: Vec<(usize, usize)> = Vec::new();
+    for (row, v) in variants.iter().enumerate() {
+        if v.variant_type != "SNP" || !is_snp_variant(v) {
+            continue;
+        }
+        let (mut alt, mut cover) = (0usize, 0usize);
+        for &c in &left {
+            let x = matrix[[row, c]];
+            if x.is_nan() {
+                continue;
+            }
+            cover += 1;
+            if x == 1.0 {
+                alt += 1;
+            }
+        }
+        if cover >= SECOND_HAP_MIN_COVER && alt as f64 >= BACKBONE_MIN_HF * cover as f64 {
+            backbone.push((v.pos, row));
+        }
+    }
+    // One site per locus, as in the haplotype search.
+    backbone.sort_unstable();
+    let mut loci: Vec<usize> = Vec::new();
+    let mut last: Option<usize> = None;
+    for (pos, row) in backbone {
+        if last.map_or(true, |l| pos - l >= SECOND_HAP_MIN_SPACING) {
+            loci.push(row);
+            last = Some(pos);
+        }
+    }
+    left.into_iter()
+        .filter(|&c| {
+            let (mut refs, mut covered) = (0usize, 0usize);
+            for &row in &loci {
+                let x = matrix[[row, c]];
+                if x.is_nan() {
+                    continue;
+                }
+                covered += 1;
+                if x == 0.0 {
+                    refs += 1;
+                }
+            }
+            refs >= FOREIGN_MIN_REF_LOCI && refs as f64 >= FOREIGN_MIN_REF_FRAC * covered as f64
+        })
+        .collect()
+}
+
+/// `<out>.read_assignment.tsv`: the haplotype of every read of the first-pass matrix.
+/// 1 is the sample's own, 2.. are foreign haplotypes, NA is a foreign read of no haplotype.
+fn read_assignment_tsv(reads: &[String], second: &SecondHaplotype) -> String {
+    let mut names: Vec<&String> = reads.iter().collect();
+    names.sort();
+    let mut out = String::from("read\thaplotype\n");
+    for name in names {
+        let haplotype = match second.haplotype_of.get(name) {
+            Some(h) => h.to_string(),
+            None if second.unclustered.contains(name) => "NA".to_string(),
+            None => "1".to_string(),
+        };
+        out.push_str(&format!("{name}\t{haplotype}\n"));
+    }
+    out
 }
 
 pub(crate) fn write_vcf(
@@ -638,9 +943,17 @@ pub(crate) fn write_vcf(
     referencelength:usize,
     indel_false_threshold: f64,
     left_align: bool,
-    links: Option<&[LinkCall]>,
+    links: Option<&RescuedCalls>,
+    snv_counts: Option<&SnvCounts>,
     indel_artifact_exempt: &HashSet<String>,
+    // Variants to label `Second_haplotype`; `None` when the detection is off.
+    second_hap: Option<&HashSet<String>>,
+    // Extra `##` header lines, written just before the `#CHROM` line.
+    extra_header: &[String],
 ) -> std::io::Result<()> {
+    let no_second_hap = HashSet::new();
+    let declare_second_hap = second_hap.is_some();
+    let second_hap = second_hap.unwrap_or(&no_second_hap);
     let mut file = File::create(Path::new(output_file))?;
 
     // Write VCF header
@@ -657,7 +970,11 @@ pub(crate) fn write_vcf(
     if links.is_some() {
         writeln!(
             file,
-            "##INFO=<ID=LINK,Number=2,Type=String,Description=\"Read-linkage rescue: the most strongly linked partner allele and the log10 hypergeometric p of their co-occurrence on co-covering reads (DP/AD/HF from the raw BAM pileup)\">"
+            "##INFO=<ID=LINKAGE_RESCUED,Number=0,Type=Flag,Description=\"SNV added or promoted to PASS by read-linkage rescue\">"
+        )?;
+        writeln!(
+            file,
+            "##INFO=<ID=LINK,Number=2,Type=String,Description=\"Read-linkage rescue: the most strongly linked partner allele and the log10 hypergeometric p of their co-occurrence on co-covering reads\">"
         )?;
     }
     writeln!(
@@ -681,6 +998,15 @@ pub(crate) fn write_vcf(
         file,
         "##FILTER=<ID=Strand_bias,Description=\"Alt-supporting reads are significantly skewed toward one strand relative to the reads covering the site\">"
     )?;
+    if declare_second_hap {
+    writeln!(
+        file,
+        "##FILTER=<ID={SECOND_HAP_FILTER},Description=\"Alt allele carried by reads of a second mtDNA haplotype in the sample (contamination or mixture): reads that are REF at the sample's own variants and share a linked set of other variants\">"
+    )?;
+    }
+    for line in extra_header {
+        writeln!(file, "{line}")?;
+    }
     writeln!(
         file,
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{}",
@@ -701,25 +1027,29 @@ pub(crate) fn write_vcf(
             .then(a.alt_allele.cmp(&b.alt_allele))
     });
 
-    let mut sorted_links: Vec<&LinkCall> = links.unwrap_or(&[]).iter().collect();
+    let mut sorted_links: Vec<&LinkCall> = links.into_iter().flat_map(|r| &r.added).collect();
     sorted_links.sort_by(|a, b| a.pos.cmp(&b.pos).then(a.alt_allele.cmp(&b.alt_allele)));
     let vcf_pos = |v: &Variant| if v.variant_type == "SNP" { v.pos + 1 } else { v.pos };
     let mut li = 0;
     for variant in sorted_variants {
         while li < sorted_links.len() && sorted_links[li].pos + 1 < vcf_pos(&variant) {
-            writeln!(file, "{}", format_link_record(sorted_links[li]))?;
+            writeln!(file, "{}", format_link_record(sorted_links[li], second_hap))?;
             li += 1;
         }
         let name = generate_variant_name(&variant);
         let skip = indel_artifact_exempt.contains(&name);
+        // An indel can share a coverage key with an SNV. Never overwrite the graph depth.
+        let depth = snv_counts.and_then(|c| c.counts(&variant)).map(|(_, dp)| dp)
+            .unwrap_or_else(|| coverage.get(&variant.pos).copied().unwrap_or(0));
         writeln!(
             file,
             "{}",
-            format_vcf_record(&variant, coverage.clone(), indel_false_threshold, skip)
+            format_vcf_record(&variant, depth, indel_false_threshold, skip,
+                links.and_then(|r| r.promoted.get(&name)), second_hap.contains(&name))
         )?;
     }
     for l in &sorted_links[li..] {
-        writeln!(file, "{}", format_link_record(l))?;
+        writeln!(file, "{}", format_link_record(l, second_hap))?;
     }
 
     Ok(())
@@ -737,11 +1067,14 @@ pub fn construct_matrix(
     read_record: &HashMap<String, Vec<serde_json::Value>>,
     cover_record: &HashMap<String, HashSet<String>>,
     variants: &[Variant],
+    include_uncalled_reads: bool,
 ) -> (Array2<f64>, Vec<Variant>, Vec<String>) {
-    let mut read_set: HashSet<String> = HashSet::new();
-    for reads in cover_record.values() {
-        read_set.extend(reads.iter().cloned());
-    }
+    let read_set: HashSet<String> = if include_uncalled_reads {
+        cover_record.values().flatten().cloned().collect()
+    } else {
+        variants.iter().filter_map(|v| cover_record.get(&generate_variant_name(v)))
+            .flatten().cloned().collect()
+    };
     let mut read_vec: Vec<String> = read_set.into_iter().collect();
     read_vec.sort();
 
@@ -772,10 +1105,8 @@ pub fn construct_matrix(
         let name = generate_variant_name(var);
         let r_index = *var_record_dict.get(&name).unwrap();
         let alt = alt_reads(read_record, &name);
-        let cover_reads = cover_record.get(&name).cloned().unwrap_or_default();
-
-        for read in cover_reads {
-            if let Some(c_index) = read_set_dict.get(&read) {
+        for read in cover_record.get(&name).into_iter().flatten() {
+            if let Some(c_index) = read_set_dict.get(read) {
                 matrix[[r_index, *c_index]] = if alt.contains(read.as_str()) {
                     1.0
                 } else {
@@ -807,9 +1138,15 @@ fn is_ont(data_type: &str) -> bool {
     matches!(data_type, "ont-r9" | "ont-r10" | "ont-denoised")
 }
 
+/// Linkage rescue runs by default on ONT; PacBio needs `--linkage-rescue`. `--no-linkage-rescue` always wins.
+pub fn resolve_linkage_rescue(data_type: &str, enable: bool, disable: bool) -> bool {
+    !disable && (enable || is_ont(data_type))
+}
+
 /// Reference window `[left, right)` of a site span `[start, end)`: widened by `GENOTYPE_FLANK`, pushed out of
-/// any homopolymer it ends in, then padded by 2. `None` when it leaves the reference (no wrap-around).
-fn genotype_window(refseq: &[u8], sites_span: (usize, usize)) -> Option<(usize, usize)> {
+/// any homopolymer it ends in, then padded by 2. ONT final genotyping can
+/// use a truncated flank at the ends of the linear BAM reference.
+fn genotype_window(refseq: &[u8], sites_span: (usize, usize), clip_ends: bool) -> Option<(usize, usize)> {
     let len = refseq.len() as isize;
     let mut left = sites_span.0 as isize - GENOTYPE_FLANK as isize;
     let mut right = sites_span.1 as isize + GENOTYPE_FLANK as isize;
@@ -820,10 +1157,10 @@ fn genotype_window(refseq: &[u8], sites_span: (usize, usize)) -> Option<(usize, 
         right += 1;
     }
     let (left, right) = (left - 2, right + 2);
-    if left < 0 || right > len {
+    if sites_span.1 > refseq.len() || (!clip_ends && (left < 0 || right > len)) {
         None
     } else {
-        Some((left as usize, right as usize))
+        Some((left.max(0) as usize, right.min(len) as usize))
     }
 }
 
@@ -833,6 +1170,9 @@ fn group_sites(variants: &[Variant]) -> Vec<Vec<usize>> {
     for want_indel in [false, true] {
         let mut idx: Vec<usize> = (0..variants.len())
             .filter(|&i| {
+                if variants[i].variant_type != "SNP" && variants[i].pos == 0 {
+                    return false;
+                }
                 let (_, r, a) = allele_span(&variants[i]);
                 (r.len() != a.len()) == want_indel
             })
@@ -928,14 +1268,14 @@ struct SiteAcc {
     any_best: BTreeSet<usize>,
 }
 
-fn build_geno_sites(refseq: &[u8], variants: &[Variant]) -> Vec<GenoSite> {
+fn build_geno_sites(refseq: &[u8], variants: &[Variant], clip_ends: bool) -> Vec<GenoSite> {
     let mut sites = Vec::new();
     for members in group_sites(variants) {
         let spans: Vec<(usize, &str, &str)> =
             members.iter().map(|&i| allele_span(&variants[i])).collect();
         let lo = spans.iter().map(|s| s.0).min().unwrap();
         let hi = spans.iter().map(|s| s.0 + s.1.len()).max().unwrap();
-        let (left, right) = match genotype_window(refseq, (lo, hi)) {
+        let (left, right) = match genotype_window(refseq, (lo, hi), clip_ends) {
             Some(w) => w,
             None => continue, // crosses the circular origin: left NaN
         };
@@ -1000,9 +1340,10 @@ fn genotype_from_bam(
     ref_name: &str,
     variants: &[Variant],
     max_ed: u32,
+    clip_ends: bool,
 ) -> (HashMap<String, Vec<serde_json::Value>>, HashMap<String, HashSet<String>>) {
     const BATCH: usize = 4096;
-    let sites = build_geno_sites(refseq, variants);
+    let sites = build_geno_sites(refseq, variants, clip_ends);
     let lefts: Vec<usize> = sites.iter().map(|s| s.left).collect();
 
     let mut qname_ids: HashMap<String, u32> = HashMap::new();
@@ -1013,7 +1354,7 @@ fn genotype_from_bam(
         eprintln!("Error: cannot open genotyping BAM {}: {}", bam.display(), e);
         std::process::exit(1);
     });
-    // Unknown name → empty genotype maps (ref pseudo-read only), no exit.
+    // An unknown contig leaves every site without callable reads.
     let target_tid: Option<i32> = match reader.header().tid(ref_name.as_bytes()) {
         Some(t) => Some(t as i32),
         None => {
@@ -1064,6 +1405,10 @@ fn genotype_from_bam(
         if rec.is_unmapped() || rec.is_secondary() || rec.seq_len() == 0 || rec.tid() != tid {
             continue;
         }
+        // The FASTA ID identifies the reference path in the graph.
+        if rec.qname() == ref_name.as_bytes() {
+            continue;
+        }
         batch.push(rec);
         if batch.len() >= BATCH {
             flush(&mut batch);
@@ -1078,7 +1423,7 @@ fn genotype_from_bam(
     for v in variants {
         let name = generate_variant_name(v);
         read_record.entry(name.clone()).or_default();
-        cover_record.entry(name).or_default().insert(ref_name.to_string());
+        cover_record.entry(name).or_default();
     }
     let mut keys: Vec<(u32, u32)> = acc.keys().copied().collect();
     keys.sort_unstable(); // deterministic output order
@@ -1107,8 +1452,6 @@ fn genotype_from_bam(
     }
     (read_record, cover_record)
 }
-
-
 
 fn write_matrix_to_csv<P: AsRef<Path>>(
     matrix: &Array2<f64>,
@@ -1200,7 +1543,7 @@ pub(crate) fn strand_bias_pvalue(fwd: usize, rev: usize, expected_fwd_frac: f64)
 }
 
 /// Strand skew: the binomial test against `null_frac` is significant AND the forward fraction is at least
-/// `STRAND_BIAS_MIN_EFFECT` away from it. Used by both denoisers; `filter_strand_bias` and the indel
+/// `STRAND_BIAS_MIN_EFFECT` away from it. Used by both denoisers; `filter_strand_bias` and the BAM
 /// recount apply the same test via `StrandEvidence::skew`, whose values they also log.
 pub(crate) fn is_strand_skewed(fwd: usize, rev: usize, null_frac: f64, p_threshold: f64) -> bool {
     strand_bias_pvalue(fwd, rev, null_frac) < p_threshold
@@ -1226,7 +1569,7 @@ enum StrandBiasAction {
 }
 
 /// Names of the reads carrying `name`'s alt.
-fn alt_reads<'a>(read_record: &'a HashMap<String, Vec<serde_json::Value>>, name: &str) -> HashSet<&'a str> {
+pub(crate) fn alt_reads<'a>(read_record: &'a HashMap<String, Vec<serde_json::Value>>, name: &str) -> HashSet<&'a str> {
     read_record
         .get(name)
         .map(|reads| reads.iter().filter_map(|r| r.as_str()).collect())
@@ -1394,7 +1737,7 @@ fn recount_flagged_indels_from_bam(
         return variants.to_vec();
     }
     // Ungated: the matrix noise gate must not move the VCF.
-    let (read_record, cover_record) = genotype_from_bam(bam, refseq, ref_name, &flagged, u32::MAX);
+    let (read_record, cover_record) = genotype_from_bam(bam, refseq, ref_name, &flagged, u32::MAX, false);
     println!(
         "Strand-bias BAM recount: {} flagged indel(s) from {} (forward fraction {:.3})",
         flagged.len(),
@@ -1735,6 +2078,11 @@ fn permutation_test(
 
         let is_snp = is_snp_variant(current_variant);
 
+        // Denoised ONT SNVs remain partners for indels, but are not tested themselves.
+        if data_type == "ont-denoised" && is_snp {
+            return false;
+        }
+
         // Jaccard co-occurrence penalizes variants on the majority lineage, so exempt high-HF, high-AC variants.
         if is_snp
             && current_variant.filter.is_none()
@@ -1805,12 +2153,421 @@ pub fn resolve_thresholds(
 }
 
 pub fn resolve_indel_false_threshold(data_type: &str, explicit: Option<f64>) -> f64 {
-    explicit.unwrap_or(if is_ont(data_type) { 0.015 } else { 0.1 })
+    explicit.unwrap_or(if is_ont(data_type) { 0.15 } else { 0.1 })
 }
 
 /// Floor on heteroplasmic frequency for calling (`-v`). PacBio defaults to 0.002; others to 0.01.
 pub fn resolve_vaf(data_type: &str, explicit: Option<f32>) -> f32 {
     explicit.unwrap_or(if data_type == "pacbio" { 0.002 } else { 0.01 })
+}
+
+fn snv_cutoff(platform: &str, explicit: Option<u8>) -> u8 {
+    explicit.unwrap_or(if platform == "ont-denoised" { 20 } else { 0 })
+}
+
+/// Raw aligned bases for VCF frequencies only. Read genotyping still uses local alignment.
+pub(crate) struct SnvCounts(Vec<[usize; 4]>);
+
+impl SnvCounts {
+    /// `None` when there is nothing to recount from: `contig` is not in the BAM, or no aligned
+    /// base on it has a known quality. The caller then keeps its graph counts.
+    fn from_bam(path: &Path, contig: &str, len: usize, cutoff: u8) -> anyhow::Result<Option<Self>> {
+        let mut bam = BamReader::from_path(path)?;
+        let Some(tid) = bam.header().tid(contig.as_bytes()) else {
+            eprintln!(
+                "Warning: SNV quality recount: contig {contig} not in {}; using graph frequencies.",
+                path.display()
+            );
+            return Ok(None);
+        };
+        let mut counts = vec![[0; 4]; len];
+        let mut known_quality = false;
+        for record in bam.records() {
+            let rec = record?;
+            // Match mpileup -A -B -x: ignore unmapped, secondary, QC-failed and duplicate reads.
+            if rec.tid() != tid as i32 || rec.flags() & 0x704 != 0 || rec.seq_len() == 0 {
+                continue;
+            }
+            let seq = rec.seq();
+            let qual = rec.qual();
+            for [q, r] in rec.aligned_pairs() {
+                let i = q as usize;
+                if qual[i] == 255 {
+                    continue;
+                }
+                known_quality = true;
+                if qual[i] < cutoff {
+                    continue;
+                }
+                if let Some(row) = counts.get_mut(r as usize) {
+                    if let Some(b) = b"ACGT".iter().position(|&b| b == seq[i]) {
+                        row[b] += 1;
+                    }
+                }
+            }
+        }
+        if !known_quality {
+            // Without this, every SNV would recount to zero and be dropped.
+            eprintln!(
+                "Warning: SNV quality recount: no base qualities on {contig} in {}; using graph frequencies.",
+                path.display()
+            );
+            return Ok(None);
+        }
+        Ok(Some(Self(counts)))
+    }
+
+    fn counts(&self, v: &Variant) -> Option<(usize, usize)> {
+        if v.variant_type != "SNP" || !is_snp_variant(v) {
+            return None;
+        }
+        let row = self.0.get(v.pos)?;
+        let idx = b"ACGT".iter().position(|&b| b == v.alt_allele.as_bytes()[0].to_ascii_uppercase())?;
+        Some((row[idx], row.iter().sum()))
+    }
+
+    fn passes(&self, v: &Variant, min_hf: f32) -> bool {
+        self.counts(v).map_or(true, |(ac, dp)| ac > 0 && ac as f32 / dp as f32 >= min_hf)
+    }
+}
+
+/// The reads one calling pass is run on.
+enum ReadSet<'a> {
+    All,
+    Without(&'a HashSet<String>),
+    Only(&'a HashSet<String>),
+}
+
+impl ReadSet<'_> {
+    fn has(&self, read: &str) -> bool {
+        match self {
+            ReadSet::All => true,
+            ReadSet::Without(out) => !out.contains(read),
+            ReadSet::Only(keep) => keep.contains(read),
+        }
+    }
+}
+
+/// Leave only `reads` on every edge, so the graph counts as if the others were never built in.
+/// The reference path (`ref_name`) always stays: it is needed to spell the REF allele.
+fn strip_reads(graph: &mut GraphicalGenome, reads: &ReadSet, ref_name: &str) {
+    if matches!(reads, ReadSet::All) {
+        return;
+    }
+    for edge in graph.edges.values_mut() {
+        if let Some(list) = edge.get_mut("reads").and_then(|r| r.as_array_mut()) {
+            list.retain(|r| r.as_str().map_or(true, |name| name == ref_name || reads.has(name)));
+        }
+    }
+}
+
+/// Copy the alignments of `reads` from `bam` to `out`; returns how many were kept.
+fn write_bam_subset(bam: &Path, reads: &ReadSet, out: &Path) -> anyhow::Result<usize> {
+    let mut reader = BamReader::from_path(bam)?;
+    let header = rust_htslib::bam::Header::from_template(reader.header());
+    let mut writer = rust_htslib::bam::Writer::from_path(out, &header, rust_htslib::bam::Format::Bam)?;
+    let mut kept = 0;
+    for record in reader.records() {
+        let rec = record?;
+        if !reads.has(std::str::from_utf8(rec.qname()).unwrap_or("")) {
+            continue;
+        }
+        writer.write(&rec)?;
+        kept += 1;
+    }
+    Ok(kept)
+}
+
+/// Everything a calling pass and its writers need besides the reads.
+struct CallParams<'a> {
+    graph_file: &'a PathBuf,
+    sample_id: &'a str,
+    ref_seq: &'a str,
+    ref_header: &'a str,
+    k: usize,
+    minimal_ac: usize,
+    hf_threshold: f32,
+    data_type: &'a str,
+    p_value_threshold: f64,
+    heteroplasmic_frequency_threshold: f64,
+    strand_bias_threshold: f64,
+    snv_min_base_quality: Option<u8>,
+    indel_false_threshold: f64,
+    permutation_frequency_threshold: f64,
+    permutation_rounds: usize,
+    left_align: bool,
+    linkage_rescue: bool,
+    indel_linked_min_hf: Option<f64>,
+}
+
+/// The calls and matrices of one pass over a fixed set of reads.
+struct CallPass {
+    /// Graph calls after every filter, with their final allele counts.
+    vars: Vec<Variant>,
+    /// Graph depth by position.
+    coverage: HashMap<usize, usize>,
+    /// Linkage-rescued calls; `None` when rescue did not run.
+    links: Option<RescuedCalls>,
+    snv_counts: Option<SnvCounts>,
+    indel_artifact_exempt: HashSet<String>,
+    /// Graph-genotyped matrix before strand-bias and permutation filtering.
+    raw: (Array2<f64>, Vec<Variant>, Vec<String>),
+    /// Final read x variant matrix (BAM genotypes when there is a BAM).
+    matrix: Array2<f64>,
+    matrix_vars: Vec<Variant>,
+    matrix_reads: Vec<String>,
+}
+
+impl CallPass {
+    /// The depth a record of `v` is written with: the quality recount for an SNV, else the graph depth.
+    fn depth(&self, v: &Variant) -> usize {
+        self.snv_counts.as_ref().and_then(|c| c.counts(v)).map(|(_, dp)| dp)
+            .unwrap_or_else(|| self.coverage.get(&v.pos).copied().unwrap_or(0))
+    }
+}
+
+/// Rows of the final matrix whose VCF record is PASS. `labelled` are the variants written with
+/// FILTER Second_haplotype (report mode only).
+fn pass_rows(pass: &CallPass, indel_false_threshold: f64, labelled: &HashSet<String>) -> Vec<usize> {
+    // A rescued call is written by `format_link_record`: no indel-artifact rule, no exemption.
+    let rescued: HashSet<String> = pass.links.iter().flat_map(|l| &l.added)
+        .map(|l| generate_variant_name(&link_variant(l)))
+        .collect();
+    (0..pass.matrix_vars.len())
+        .filter(|&row| {
+            let v = &pass.matrix_vars[row];
+            let name = generate_variant_name(v);
+            let (threshold, skip) = if rescued.contains(&name) {
+                (0.0, false)
+            } else {
+                (indel_false_threshold, pass.indel_artifact_exempt.contains(&name))
+            };
+            record_filters(v, pass.depth(v), threshold, skip, labelled.contains(&name)).is_empty()
+        })
+        .collect()
+}
+
+/// One pass of graph calling, filtering and BAM genotyping over the reads in `subset`.
+/// `bam` must already hold only those reads.
+fn call_pass(p: &CallParams, bam: Option<&Path>, subset: &ReadSet) -> CallPass {
+    // read in graphical genome
+    let mut graph = agg::GraphicalGenome::load_graph(p.graph_file).unwrap();
+    strip_reads(&mut graph, subset, p.ref_header);
+
+    let (variants, graph_coverage, read_record, cover_record) =
+        get_variant(
+            &mut graph,
+            p.k,
+            p.ref_header,
+            p.ref_seq.len(),
+            if p.left_align { Some(p.ref_seq.as_bytes()) } else { None },
+        );
+    drop(graph);
+    let candidates = collapse_identical_records(variants, p.ref_seq.len());
+    let coverage = &graph_coverage;
+    let filtered_var = filter_vcf_record(&candidates, coverage, p.minimal_ac, p.hf_threshold);
+    let (matrix, var_record, read_set) =
+        construct_matrix(&read_record, &cover_record, &filtered_var, true);
+
+    // Strand-bias filtering runs before the permutation test so artifacts do not feed its null.
+    let action = if p.data_type == "ont-denoised" { StrandBiasAction::Drop } else { StrandBiasAction::Flag };
+    let (sb_filtered_var, sb_matrix) = match bam {
+        Some(bam) => {
+            let (strand_map, fwd_frac) = build_strand_map(bam);
+            println!("Library forward-strand fraction: {:.3}", fwd_frac);
+            println!("Strand-bias action: {:?} (SNPs below HF {:.3})", action, STRAND_BIAS_DROP_MAX_HF);
+            let (sb_var, sb_matrix) = filter_strand_bias(
+                &var_record,
+                &matrix,
+                &read_record,
+                &strand_map,
+                &cover_record,
+                coverage,
+                fwd_frac,
+                p.strand_bias_threshold,
+                p.permutation_frequency_threshold,
+                action,
+            );
+            let sb_var = recount_flagged_indels_from_bam(
+                &sb_var, bam, &strand_map, fwd_frac, p.ref_seq.as_bytes(), p.ref_header,
+                p.strand_bias_threshold,
+            );
+            (sb_var, sb_matrix)
+        }
+        None => (var_record.clone(), matrix.clone()),
+    };
+
+    let (permu_filtered_var, filtered_matrix) = permutation_test(
+        &sb_matrix,
+        p.p_value_threshold,
+        p.heteroplasmic_frequency_threshold,
+        p.permutation_rounds,
+        &sb_filtered_var,
+        coverage,
+        p.permutation_frequency_threshold,
+        p.data_type,
+        p.indel_false_threshold,
+        p.indel_linked_min_hf,
+    );
+
+    // Only the filtered graph calls and potential linkage rescues need final genotypes.
+    let evidence = bam.filter(|_| p.linkage_rescue).and_then(|path| {
+        match linkage::rescue(path, p.ref_seq.as_bytes(), p.ref_header) {
+            Ok((evidence, _)) => Some(evidence),
+            Err(e) => {
+                eprintln!("Warning: linkage rescue failed ({e:#}); continuing without it.");
+                None
+            }
+        }
+    });
+    let cutoff = snv_cutoff(p.data_type, p.snv_min_base_quality);
+    let snv_counts = if cutoff == 0 {
+        None
+    } else if let Some(path) = bam {
+        SnvCounts::from_bam(path, p.ref_header, p.ref_seq.len(), cutoff)
+            .unwrap_or_else(|e| { eprintln!("SNV recount failed: {e}"); std::process::exit(1) })
+    } else {
+        eprintln!("Warning: no BAM for SNV quality recount; using graph frequencies.");
+        None
+    };
+    let mut genotypes = bam.map(|path| {
+        let mut sites = permu_filtered_var.clone();
+        if let Some(evidence) = &evidence {
+            let mut names: HashSet<_> = sites.iter().map(generate_variant_name).collect();
+            for candidate in evidence.candidates() {
+                let variant = link_variant(candidate);
+                if names.insert(generate_variant_name(&variant)) {
+                    sites.push(variant);
+                }
+            }
+        }
+        let max_ed = if is_ont(p.data_type) { GENOTYPE_MAX_ED_ONT } else { u32::MAX };
+        genotype_from_bam(path, p.ref_seq.as_bytes(), p.ref_header, &sites, max_ed, is_ont(p.data_type))
+    });
+    // Disallow a below-floor SNV as either endpoint, even if another partner survives.
+    if let (Some(counts), Some(ev), Some((_, cover))) = (&snv_counts, &evidence, &mut genotypes) {
+        for v in ev.candidates().iter().map(link_variant) {
+            if !counts.passes(&v, p.hf_threshold) {
+                cover.remove(&generate_variant_name(&v));
+            }
+        }
+    }
+    // Recheck links against exactly the calls used for the final matrix.
+    let link_calls = evidence.as_ref().zip(genotypes.as_ref())
+        .map(|(evidence, (reads, cover))| evidence.recheck(reads, cover));
+    let (mut permu_filtered_var, mut new_links) = match &link_calls {
+        Some(calls) => merge_link_calls(&permu_filtered_var, calls),
+        None => (permu_filtered_var, RescuedCalls::default()),
+    };
+    if let Some(counts) = &snv_counts {
+        permu_filtered_var.retain_mut(|v| {
+            if let Some((ac, _)) = counts.counts(v) {
+                v.allele_count = ac;
+            }
+            counts.passes(v, p.hf_threshold)
+        });
+        for link in &mut new_links.added {
+            if let Some((ac, dp)) = counts.counts(&link_variant(link)) {
+                link.ac = ac as u32;
+                link.dp = dp as u32;
+            }
+        }
+    }
+    for l in &new_links.added {
+        println!(
+            "LINK m.{}{}>{} AC {} DP {} ({}/{}) partner {} shared {} enrich {:.1} log10p {:.2}",
+            l.pos + 1, l.ref_allele, l.alt_allele, l.ac, l.dp, l.fwd, l.rev,
+            l.partner_name, l.shared, l.enrich, l.log10p
+        );
+    }
+    // Promoted PacBio indels that survived the test are PASS, not Potential_Artifact.
+    let indel_artifact_exempt: HashSet<String> = permu_filtered_var
+        .iter()
+        .filter(|v| {
+            let depth = coverage.get(&v.pos).copied().unwrap_or(0);
+            let hf = if depth == 0 { 0.0 } else { v.allele_count as f64 / depth as f64 };
+            promoted_pb_indel(v, hf, p.data_type, p.indel_false_threshold, p.indel_linked_min_hf)
+        })
+        .map(generate_variant_name)
+        .collect();
+
+    // Final read x variant matrix, from BAM genotypes when there is a BAM.
+    let (final_matrix, final_vars, final_reads) = if let Some((reads, cover)) = &genotypes {
+        let mut retained = permu_filtered_var.clone();
+        retained.extend(new_links.added.iter().map(link_variant));
+        let (matrix, variants, names) = construct_matrix(reads, cover, &retained, false);
+        println!("Genotyped {} variants x {} reads from BAM", variants.len(), names.len());
+        (matrix, variants, names)
+    } else {
+        (filtered_matrix, permu_filtered_var.clone(), read_set.clone())
+    };
+
+    let links = link_calls.is_some().then_some(new_links);
+    CallPass {
+        vars: permu_filtered_var,
+        coverage: graph_coverage,
+        links,
+        snv_counts,
+        indel_artifact_exempt,
+        raw: (matrix, var_record, read_set),
+        matrix: final_matrix,
+        matrix_vars: final_vars,
+        matrix_reads: final_reads,
+    }
+}
+
+/// `call_pass` on a subset of the reads, which are first copied to the temporary BAM `tmp`.
+fn call_subset(p: &CallParams, bam: Option<&Path>, subset: &ReadSet, tmp: &Path) -> CallPass {
+    let Some(bam) = bam else { return call_pass(p, None, subset) };
+    if let Err(e) = write_bam_subset(bam, subset, tmp) {
+        eprintln!("Error writing {}: {e:#}", tmp.display());
+        std::process::exit(1);
+    }
+    let pass = call_pass(p, Some(tmp), subset);
+    let _ = std::fs::remove_file(tmp);
+    pass
+}
+
+/// Write the calls of one haplotype: the VCF `out` and `.matrix.csv` (its PASS records); for the
+/// sample's own haplotype (`own`) also `.evidence_matrix.csv` (every record) and `.raw_matrix.csv`.
+fn write_calls(
+    p: &CallParams,
+    pass: &CallPass,
+    out: &PathBuf,
+    labels: Option<&HashSet<String>>,
+    header: &[String],
+    own: bool,
+) {
+    let _ = write_vcf(
+        &pass.vars,
+        &pass.coverage,
+        out,
+        p.sample_id,
+        p.ref_header,
+        p.ref_seq.len(),
+        p.indel_false_threshold,
+        p.left_align,
+        pass.links.as_ref(),
+        pass.snv_counts.as_ref(),
+        &pass.indel_artifact_exempt,
+        labels,
+        header,
+    );
+    if own {
+        let _ = write_matrix_to_csv(&pass.raw.0, &pass.raw.1, &pass.raw.2, out.with_extension("raw_matrix.csv"));
+    }
+    // matrix.csv: the PASS records of this VCF. evidence_matrix.csv: every record of it.
+    let none = HashSet::new();
+    let rows = pass_rows(pass, p.indel_false_threshold, labels.unwrap_or(&none));
+    let pass_vars: Vec<Variant> = rows.iter().map(|&r| pass.matrix_vars[r].clone()).collect();
+    if let Err(e) = write_matrix_to_csv(&pass.matrix.select(Axis(0), &rows), &pass_vars, &pass.matrix_reads, out.with_extension("matrix.csv")) {
+        eprintln!("Error writing matrix: {e}");
+    }
+    if own {
+        if let Err(e) = write_matrix_to_csv(&pass.matrix, &pass.matrix_vars, &pass.matrix_reads, out.with_extension("evidence_matrix.csv")) {
+            eprintln!("Error writing evidence matrix: {e}");
+        }
+    }
 }
 
 pub fn start(
@@ -1827,12 +2584,17 @@ pub fn start(
     // Raw (pre-denoise) BAM of the same reads: strand map, linkage rescue and the matrix.
     bam: Option<&Path>,
     strand_bias_threshold: f64,
+    snv_min_base_quality: Option<u8>,
     indel_false_threshold: f64,
     permutation_frequency_threshold: f64,
     permutation_rounds: usize,
     left_align: bool,
-    no_linkage_rescue: bool,
+    linkage_rescue: bool,
     indel_linked_min_hf: Option<f64>,
+    // Detect reads of a second mtDNA haplotype and label their variants `Second_haplotype`.
+    flag_second_haplotype: bool,
+    // With the detection on: keep those reads and variants in the final read x variant matrix.
+    report_second_haplotype: bool,
 ) {
     // reference fasta information
     let ref_reader = Reader::from_file(fasta_reference).unwrap();
@@ -1840,177 +2602,82 @@ pub fn start(
     let ref_seq = String::from_utf8_lossy(reference_sequence[0].seq()).to_string();
     let ref_header = reference_sequence[0].id().to_string();
 
-    // read in graphical genome
-    let graph = agg::GraphicalGenome::load_graph(graph_file).unwrap();
-
-    let (variants, coverage, read_record, cover_record) =
-        get_variant(
-            &mut graph.clone(),
-            k,
-            &ref_header,
-            ref_seq.len(),
-            if left_align { Some(ref_seq.as_bytes()) } else { None },
-        );
-    let collapsed_var = collapse_identical_records(variants, ref_seq.len());
-    let filtered_var = filter_vcf_record(&collapsed_var, &coverage, minimal_ac, hf_threshold);
-    // modified, exclude filtered data for FPs
-
-    // modified, exclude filtered data
-    let (matrix, var_record, read_set) =
-        construct_matrix(&read_record, &cover_record, &filtered_var);
-    let matrix_output_raw = output_file.with_extension("raw_matrix.csv");
-    let _ = write_matrix_to_csv(&matrix, &var_record, &read_set, matrix_output_raw);
-
-    // Strand-bias filtering runs before the permutation test so artifacts do not feed its null.
-    let action = if data_type == "ont-denoised" { StrandBiasAction::Drop } else { StrandBiasAction::Flag };
-    // Linkage rescue runs on ONT only; PacBio is not evaluated.
-    let linkage_bam = bam.filter(|_| is_ont(data_type) && !no_linkage_rescue);
-    let (sb_filtered_var, sb_matrix) = match bam {
-        Some(bam) => {
-            let (strand_map, fwd_frac) = build_strand_map(bam);
-            println!("Library forward-strand fraction: {:.3}", fwd_frac);
-            println!("Strand-bias action: {:?} (SNPs below HF {:.3})", action, STRAND_BIAS_DROP_MAX_HF);
-            let (sb_var, sb_matrix) = filter_strand_bias(
-                &var_record,
-                &matrix,
-                &read_record,
-                &strand_map,
-                &cover_record,
-                &coverage,
-                fwd_frac,
-                strand_bias_threshold,
-                permutation_frequency_threshold,
-                action,
-            );
-            let sb_var = recount_flagged_indels_from_bam(
-                &sb_var,
-                bam,
-                &strand_map,
-                fwd_frac,
-                ref_seq.as_bytes(),
-                &ref_header,
-                strand_bias_threshold,
-            );
-            (sb_var, sb_matrix)
-        }
-        None => (var_record.clone(), matrix.clone()),
-    };
-
-    let (permu_filtered_var, filtered_matrix) = permutation_test(
-        &sb_matrix,
+    let params = CallParams {
+        graph_file,
+        sample_id,
+        ref_seq: &ref_seq,
+        ref_header: &ref_header,
+        k,
+        minimal_ac,
+        hf_threshold,
+        data_type,
         p_value_threshold,
         heteroplasmic_frequency_threshold,
-        permutation_rounds,
-        &sb_filtered_var,
-        &coverage,
+        strand_bias_threshold,
+        snv_min_base_quality,
+        indel_false_threshold,
         permutation_frequency_threshold,
-        data_type,
-        indel_false_threshold,
-        indel_linked_min_hf,
-    );
-
-    let link_calls: Option<Vec<LinkCall>> = linkage_bam.and_then(|bam| {
-        match linkage::rescue(bam, ref_seq.as_bytes(), &ref_header) {
-            Ok((calls, _summary)) => Some(calls),
-            Err(e) => {
-                eprintln!("Warning: linkage rescue failed ({e:#}); continuing without it.");
-                None
-            }
-        }
-    });
-    let (permu_filtered_var, new_links) = match &link_calls {
-        Some(calls) => merge_link_calls(&permu_filtered_var, calls),
-        None => (permu_filtered_var, Vec::new()),
-    };
-    for l in &new_links {
-        println!(
-            "LINK m.{}{}>{} AC {} DP {} ({}/{}) partner {} shared {} enrich {:.1} log10p {:.2}",
-            l.pos + 1, l.ref_allele, l.alt_allele, l.ac, l.dp, l.fwd, l.rev,
-            l.partner_name, l.shared, l.enrich, l.log10p
-        );
-    }
-    let rescued_var: Vec<Variant> = new_links.iter().map(link_variant).collect();
-
-    // Promoted PacBio indels that survived the test are PASS, not Potential_Artifact.
-    let indel_artifact_exempt: HashSet<String> = permu_filtered_var
-        .iter()
-        .filter(|v| {
-            let depth = coverage.get(&v.pos).copied().unwrap_or(0);
-            let hf = if depth == 0 { 0.0 } else { v.allele_count as f64 / depth as f64 };
-            promoted_pb_indel(v, hf, data_type, indel_false_threshold, indel_linked_min_hf)
-        })
-        .map(generate_variant_name)
-        .collect();
-
-    // write filtered vcf
-    let _ = write_vcf(
-        &permu_filtered_var,
-        &coverage,
-        output_file,
-        sample_id,
-        &ref_header,
-        ref_seq.len(),
-        indel_false_threshold,
+        permutation_rounds,
         left_align,
-        link_calls.as_ref().map(|_| new_links.as_slice()),
-        &indel_artifact_exempt,
-    );
-    // The VCF and every filter above run on the graph; only the lineage matrix is BAM-genotyped.
-    let genotype_src = bam.map(|bam| GenotypeSource {
-        bam,
-        refseq: ref_seq.as_bytes(),
-        ref_name: &ref_header,
-        max_ed: if is_ont(data_type) { GENOTYPE_MAX_ED_ONT } else { u32::MAX },
-    });
-    if let Err(e) = write_final_matrix(
-        output_file,
-        &filtered_matrix,
-        &permu_filtered_var,
-        &rescued_var,
-        &read_set,
-        genotype_src.as_ref(),
-    ) {
-        eprintln!("Error writing matrix: {e}");
-    }
-}
+        linkage_rescue,
+        indel_linked_min_hf,
+    };
+    let first = call_pass(&params, bam, &ReadSet::All);
 
-/// Where to re-genotype the final variants from.
-struct GenotypeSource<'a> {
-    bam: &'a Path,
-    refseq: &'a [u8],
-    ref_name: &'a str,
-    max_ed: u32,
-}
-
-/// Writes `<output>.matrix.csv`: re-genotyped from the BAM when one is given, else the graph matrix.
-fn write_final_matrix(
-    output_file: &Path,
-    graph_matrix: &Array2<f64>,
-    variants: &[Variant],
-    rescued: &[Variant],
-    graph_reads: &[String],
-    genotype: Option<&GenotypeSource>,
-) -> Result<(), Box<dyn Error>> {
-    let matrix_output = output_file.with_extension("matrix.csv");
-    match genotype {
-        None => {
-            eprintln!("Warning: no --bam given; matrix.csv comes from the graph, not from re-genotyped reads.");
-            write_matrix_to_csv(graph_matrix, variants, graph_reads, matrix_output)
+    // Reads that are not the sample's own mtDNA (contamination, mixture, stray NUMT reads).
+    let second = if flag_second_haplotype {
+        detect_second_haplotype(&first.matrix, &first.matrix_vars, &first.matrix_reads, &ref_header)
+    } else {
+        SecondHaplotype::default()
+    };
+    let foreign = second.excluded();
+    let total = first.matrix_reads.len();
+    if flag_second_haplotype {
+        println!(
+            "Second haplotype: {} of {} reads in {} foreign haplotype(s), {} other foreign read(s)",
+            second.reads.len(), total, second.n_foreign(), second.unclustered.len(),
+        );
+        if second.n_foreign() == SECOND_HAP_MAX_ROUNDS {
+            eprintln!("Warning: {SECOND_HAP_MAX_ROUNDS} foreign haplotypes found, the limit; the remaining reads may still be mixed.");
         }
-        Some(src) => {
-            let all: Vec<Variant> = variants.iter().chain(rescued).cloned().collect();
-            let (read_record, cover_record) =
-                genotype_from_bam(src.bam, src.refseq, src.ref_name, &all, src.max_ed);
-            let (matrix, var_record, read_set) =
-                construct_matrix(&read_record, &cover_record, &all);
-            println!(
-                "Genotyped {} variants x {} reads from {}",
-                var_record.len(),
-                read_set.len(),
-                src.bam.display()
+        if foreign.len() as f64 >= SECOND_HAP_AMBIGUOUS_FRAC * total.max(1) as f64 {
+            eprintln!(
+                "Warning: {:.1}% of the reads are foreign; which haplotype is the sample's own is not reliable.",
+                100.0 * foreign.len() as f64 / total.max(1) as f64
             );
-            write_matrix_to_csv(&matrix, &var_record, &read_set, matrix_output)
         }
+        if let Err(e) = std::fs::write(
+            output_file.with_extension("read_assignment.tsv"),
+            read_assignment_tsv(&first.matrix_reads, &second),
+        ) {
+            eprintln!("Error writing read assignment: {e}");
+        }
+    }
+
+    // One haplotype, or report mode: the first pass is the result.
+    if foreign.is_empty() || report_second_haplotype {
+        let labels = flag_second_haplotype.then_some(&second.variants);
+        write_calls(&params, &first, output_file, labels, &[], true);
+        return;
+    }
+
+    // Haplotype 1 is the sample's own; 2.. are the foreign ones. Each is called once, on its own reads.
+    let haplotypes = second.n_foreign() + 1;
+    let tmp = output_file.with_extension("subset.tmp.bam");
+    for hap in 1..=haplotypes {
+        let members: HashSet<String> = second.haplotype_of.iter()
+            .filter(|(_, h)| **h == hap)
+            .map(|(read, _)| read.clone())
+            .collect();
+        let (subset, out, n_reads) = if hap == 1 {
+            (ReadSet::Without(&foreign), output_file.clone(), total - foreign.len())
+        } else {
+            (ReadSet::Only(&members), output_file.with_extension(format!("hap{hap}.vcf")), members.len())
+        };
+        println!("Haplotype {hap} of {haplotypes}: calling on {n_reads} reads");
+        let pass = call_subset(&params, bam, &subset, &tmp);
+        let header = [format!("##HimitoHaplotype=index={hap};of={haplotypes};reads={n_reads};total={total}")];
+        write_calls(&params, &pass, &out, None, &header, hap == 1);
     }
 }
 
@@ -2142,7 +2809,7 @@ mod tests {
     // ---- permutation test ----
 
     #[test]
-    fn permutation_test_rejects_a_scattered_snp_except_on_pacbio() {
+    fn permutation_test_platform_exemptions() {
         // A SNP and an indel carried by the same 3 of 30 reads, and a SNP scattered over 3 other reads.
         let variants = vec![snp(100, "A", 3), var(200, "TT", "T", 3), snp(300, "G", 3)];
         let mut matrix = Array2::<f64>::zeros((3, 30));
@@ -2152,13 +2819,27 @@ mod tests {
         }
         let coverage: HashMap<usize, usize> = variants.iter().map(|v| (v.pos, 30)).collect();
         let artifact = generate_variant_name(&variants[2]);
-        // Denoising leaves systematic error behind, so ont-denoised tests SNPs; PacBio SNPs are exempt.
-        for (data_type, artifact_kept) in [("ont-denoised", false), ("pacbio", true)] {
+        // Denoised ONT exempts SNPs but raw ONT does not.
+        for (data_type, artifact_kept) in [("ont-denoised", true), ("ont-r10", false), ("ont-r9", false), ("pacbio", true)] {
             let (kept, _) = permutation_test(&matrix, 0.5, 0.9, 200, &variants, &coverage, 0.9, data_type, resolve_indel_false_threshold(data_type, None), None);
             let names: Vec<String> = kept.iter().map(generate_variant_name).collect();
             assert_eq!(names.contains(&artifact), artifact_kept, "{data_type}");
             assert_eq!(names.len(), 2 + artifact_kept as usize, "{data_type}: the lineage pair survives");
         }
+    }
+
+    #[test]
+    fn denoised_ont_still_tests_indels_against_exempt_snvs() {
+        let variants = vec![snp(100, "A", 3), var(200, "TT", "T", 3)];
+        let coverage = [(100, 30), (200, 30)].into_iter().collect();
+        let mut matrix = Array2::<f64>::zeros((2, 30));
+        matrix.slice_mut(s![0, 0..3]).fill(1.0);
+        matrix.slice_mut(s![1, 10..13]).fill(1.0);
+        let (kept, _) = permutation_test(
+            &matrix, 0.01, 0.2, 200, &variants, &coverage, 0.7, "ont-denoised", 0.15, None,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].pos, 100);
     }
 
     #[test]
@@ -2169,7 +2850,7 @@ mod tests {
         let mut matrix = Array2::<f64>::zeros((2, 10));
         matrix.slice_mut(s![.., ..9]).fill(1.0);
         let coverage: HashMap<usize, usize> = [(100, 100), (200, 100)].into_iter().collect();
-        let (kept, _) = permutation_test(&matrix, 0.5, 0.5, 16, &variants, &coverage, 0.7, "ont-denoised", 0.015, None);
+        let (kept, _) = permutation_test(&matrix, 0.5, 0.5, 16, &variants, &coverage, 0.7, "ont-r10", 0.015, None);
         assert_eq!(kept.len(), 2, "an untested variant must be kept, not dropped");
     }
 
@@ -2394,7 +3075,7 @@ mod tests {
     fn ont_permutation_outcomes_are_pinned() {
         // Lineage A (AC 20), lineage B (AC 6), an adjacent error pair, a scattered SNP, a 1 bp deletion and an
         // AC-30 SNP on reads no other row uses, all at depth 6500. The scattered and AC-30 SNPs look like the
-        // null (p ~ 1) and are rejected; every other row sits at the p floor.
+        // null (p ~ 1) and are rejected on raw ONT only. Every other row sits at the p floor.
         let variants = vec![
             snp(1000, "A", 20), snp(3000, "A", 20), snp(5000, "A", 20), snp(7000, "C", 6), snp(9000, "C", 6),
             snp(11000, "G", 3), snp(11001, "G", 3), snp(13000, "A", 3), var(15000, "TT", "T", 10), snp(17000, "C", 30),
@@ -2413,7 +3094,11 @@ mod tests {
         for dt in ["ont-r9", "ont-r10", "ont-denoised"] {
             let (kept, _) = permutation_test(&matrix, 0.01, 0.2, 1000, &variants, &coverage, 0.7, dt, 0.015, None);
             let kept: Vec<usize> = kept.iter().map(|v| v.pos).collect();
-            assert_eq!(kept, vec![1000, 3000, 5000, 7000, 9000, 11000, 11001, 15000], "{dt}");
+            if dt == "ont-denoised" {
+                assert_eq!(kept, variants.iter().map(|v| v.pos).collect::<Vec<_>>());
+            } else {
+                assert_eq!(kept, vec![1000, 3000, 5000, 7000, 9000, 11000, 11001, 15000], "{dt}");
+            }
             let partners = partners_of(&tested, &variants, &coverage, dt);
             let outcomes = adaptive_permutation(&matrix, &tested, &partners, &names, 1000, 0.01);
             let got: Vec<(u32, u32)> = outcomes.iter().map(|o| (o.exceed, o.draws)).collect();
@@ -2461,7 +3146,8 @@ mod tests {
 
     fn run_sb(case: &SbCase, library_frac: f64, action: StrandBiasAction) -> (Vec<Variant>, Array2<f64>) {
         filter_strand_bias(
-            &case.variants, &case.matrix, &case.read_record, &case.strand_map, &case.cover_record, &case.coverage,
+            &case.variants, &case.matrix, &case.read_record, &case.strand_map, &case.cover_record,
+            &case.coverage,
             library_frac, 0.01, 0.7, action,
         )
     }
@@ -2582,6 +3268,31 @@ mod tests {
     }
 
     #[test]
+    fn reference_edge_with_ambiguous_base_is_an_exact_match() {
+        let mut graph = graph(
+            &[("A1", json!({"pos": 0, "seq": "CTACN"})), ("A2", json!({"pos": 7, "seq": "ATTCC"}))],
+            &[("E_ref", json!({"src": ["A1"], "dst": ["A2"], "seq": "TT", "reads": ["chrM", "observed"]}))],
+        );
+        build::generate_cigar(&mut graph, "chrM", 5, 3000, 2);
+        assert_eq!(graph.edges["E_ref"]["variants"], "7=");
+        let (variants, _, _, _) = get_variant(&mut graph, 5, "chrM", 12, None);
+        assert!(variants.is_empty());
+    }
+
+    #[test]
+    fn graph_depth_and_matrix_exclude_only_the_reference_path() {
+        let mut graph = homopolymer_bubble_graph();
+        graph.edges.get_mut("E_ref").unwrap()["reads"] = json!(["chrM_ref", "sample_ref"]);
+        let n = HOMOPOLYMER_REF.len();
+        let (variants, depth, alt, cover) = get_variant(&mut graph, 3, "chrM_ref", n, Some(HOMOPOLYMER_REF));
+        let variants = collapse_identical_records(variants, n);
+        assert_eq!(depth[&variants[0].pos], 8);
+        let (matrix, _, reads) = construct_matrix(&alt, &cover, &variants, true);
+        assert_eq!(reads, ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "sample_ref"]);
+        assert_eq!(matrix.row(0).to_vec(), [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0]);
+    }
+
+    #[test]
     fn get_variant_left_align_merges_equivalent_spellings_and_their_reads() {
         let n = HOMOPOLYMER_REF.len();
         // Without alignment the two spellings stay separate records at their original anchors.
@@ -2608,7 +3319,7 @@ mod tests {
         for left_align in [true, false] {
             let path = std::env::temp_dir().join(format!("himito_left_align_{left_align}_{}.vcf", std::process::id()));
             let coverage: HashMap<usize, usize> = [(5, 30)].into_iter().collect();
-            write_vcf(&[del_at(HOMOPOLYMER_REF, 5, 1, 3)], &coverage, &path, "s1", "chrM", 10, 0.1, left_align, None, &HashSet::new()).unwrap();
+            write_vcf(&[del_at(HOMOPOLYMER_REF, 5, 1, 3)], &coverage, &path, "s1", "chrM", 10, 0.1, left_align, None, None, &HashSet::new(), None, &[]).unwrap();
             let vcf = std::fs::read_to_string(&path).unwrap();
             assert_eq!(vcf.contains("##HimitoNormalization=left-aligned"), left_align);
         }
@@ -2616,16 +3327,15 @@ mod tests {
 
     #[test]
     fn small_indel_at_ont_threshold_passes_above_and_is_artifact_below() {
-        let cov: HashMap<usize, usize> = [(100, 1000)].into_iter().collect();
-        let rec = format_vcf_record(&var(100, "GA", "G", 18), cov.clone(), 0.015, false);
-        assert!(rec.contains("\tPASS\t"), "HF 0.018 should pass at 0.015: {rec}");
-        let rec = format_vcf_record(&var(100, "GA", "G", 11), cov, 0.015, false);
-        assert!(rec.contains("Potential_Artifact"), "HF 0.011 should be flagged: {rec}");
+        let rec = format_vcf_record(&var(100, "GA", "G", 18), 100, 0.15, false, None, false);
+        assert!(rec.contains("\tPASS\t"), "HF 0.18 should pass at 0.15: {rec}");
+        let rec = format_vcf_record(&var(100, "GA", "G", 11), 100, 0.15, false, None, false);
+        assert!(rec.contains("Potential_Artifact"), "HF 0.11 should be flagged: {rec}");
     }
 
     #[test]
     fn indel_false_threshold_preset_by_data_type() {
-        for (dt, preset) in [("ont-r9", 0.015), ("ont-r10", 0.015), ("ont-denoised", 0.015), ("pacbio", 0.1)] {
+        for (dt, preset) in [("ont-r9", 0.15), ("ont-r10", 0.15), ("ont-denoised", 0.15), ("pacbio", 0.1)] {
             assert_eq!(resolve_indel_false_threshold(dt, None), preset, "{dt}");
             assert_eq!(resolve_indel_false_threshold(dt, Some(0.05)), 0.05, "{dt}: an explicit value wins");
         }
@@ -2650,15 +3360,15 @@ mod tests {
     fn genotype_window_flanks_pushes_out_of_homopolymers_and_pads() {
         let unique: Vec<u8> = b"ACGT".iter().cycle().take(40).copied().collect();
         // SNP at 20: [20 - 10, 21 + 10), then 2 more on each side.
-        assert_eq!(genotype_window(&unique, (20, 21)), Some((8, 33)));
+        assert_eq!(genotype_window(&unique, (20, 21), false), Some((8, 33)));
         // Leaving the reference on either side: no window.
-        assert_eq!(genotype_window(&unique, (3, 4)), None);
-        assert_eq!(genotype_window(&unique, (36, 37)), None);
+        assert_eq!(genotype_window(&unique, (3, 4), false), None);
+        assert_eq!(genotype_window(&unique, (36, 37), false), None);
         // Window ends inside A-runs are pushed out of them before padding.
         let mut hp = unique.clone();
         hp[8..12].fill(b'A');
         hp[30..34].fill(b'A');
-        assert_eq!(genotype_window(&hp, (20, 21)), Some((6, 36)));
+        assert_eq!(genotype_window(&hp, (20, 21), false), Some((6, 36)));
     }
 
     #[test]
@@ -2707,6 +3417,39 @@ mod tests {
         var(30, "A", "T", 5)
     }
 
+    #[test]
+    fn quality_cutoff_is_platform_specific_and_overridable() {
+        assert_eq!(snv_cutoff("ont-denoised", None), 20);
+        for platform in ["ont-r9", "ont-r10", "pacbio"] {
+            assert_eq!(snv_cutoff(platform, None), 0);
+        }
+        assert_eq!(snv_cutoff("ont-denoised", Some(30)), 30);
+        assert_eq!(snv_cutoff("ont-denoised", Some(0)), 0);
+    }
+
+    #[test]
+    fn snv_quality_counts_are_inclusive_and_ignore_gaps_and_missing_qualities() {
+        let path = std::env::temp_dir().join(format!("himito_quality_{}.sam", std::process::id()));
+        let mut sam = String::from("@HD\tVN:1.6\n@SQ\tSN:chrM\tLN:60\n");
+        for (i, (flag, cigar, seq, quality)) in [
+            (0, "1M", "T", "5"), (16, "1M", "A", "?"), (0, "1M", "T", "4"),
+            (0, "1M", "T", "*"), (0, "1M", "N", "I"), (1024, "1M", "T", "I"),
+            (0, "1M1D1M", "TT", "II"), (0, "1M1N1M", "TT", "II"),
+        ].iter().enumerate() {
+            let pos = if cigar.len() == 2 { 31 } else { 30 };
+            sam.push_str(&format!("r{i}\t{flag}\tchrM\t{pos}\t60\t{cigar}\t*\t0\t0\t{seq}\t{quality}\n"));
+        }
+        std::fs::write(&path, sam).unwrap();
+        let q20 = SnvCounts::from_bam(&path, "chrM", 60, 20).unwrap().unwrap();
+        let q30 = SnvCounts::from_bam(&path, "chrM", 60, 30).unwrap().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(q20.counts(&geno_snp()), Some((1, 2)));
+        assert_eq!(q30.counts(&geno_snp()), Some((0, 1)));
+        assert!(q20.passes(&geno_snp(), 0.5));
+        assert!(!q30.passes(&geno_snp(), 0.01));
+        assert_eq!(q20.counts(&var(30, "AC", "A", 3)), None);
+    }
+
     fn geno_path(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_data/genotype").join(name)
     }
@@ -2715,7 +3458,7 @@ mod tests {
         sam: &str,
         variants: &[Variant],
     ) -> (HashMap<String, Vec<serde_json::Value>>, HashMap<String, HashSet<String>>) {
-        genotype_from_bam(&geno_path(sam), GENO_REF.as_bytes(), "chrM", variants, u32::MAX)
+        genotype_from_bam(&geno_path(sam), GENO_REF.as_bytes(), "chrM", variants, u32::MAX, false)
     }
 
     #[test]
@@ -2731,8 +3474,51 @@ mod tests {
         assert!(!cover.contains("r_short"), "read ends inside the window -> not covered");
         // Primary + supplementary agree (both ALT): one call.
         assert!(cover.contains("r_split") && alt.contains("r_split"));
-        // Reference pseudo-read: covered, never alt (an all-0 column).
-        assert!(cover.contains("chrM") && !alt.contains("chrM"));
+        assert!(!cover.contains("chrM") && !alt.contains("chrM"));
+    }
+
+    #[test]
+    fn bam_matrix_excludes_the_reference_name() {
+        let sam = std::fs::read_to_string(geno_path("reads.sam")).unwrap();
+        let collision = sam.replace("r_alt\t", "chrM\t");
+        let fixture = std::env::temp_dir().join(format!("himito_reference_qname_{}.sam", std::process::id()));
+        std::fs::write(&fixture, collision).unwrap();
+        let (alt, coverage) = genotype_from_bam(
+            &fixture, GENO_REF.as_bytes(), "chrM", &[geno_snp()], u32::MAX, false,
+        );
+        let (matrix, _, reads) = construct_matrix(&alt, &coverage, &[geno_snp()], true);
+        let col = |name| reads.iter().position(|read| read == name).unwrap();
+        assert!(!reads.iter().any(|read| read == "chrM"));
+        assert_eq!(matrix[[0, col("r_split")]], 1.0);
+        std::fs::remove_file(fixture).unwrap();
+    }
+
+    #[test]
+    fn graph_counts_drive_calling_even_when_final_bam_genotypes_differ() {
+        let mut variant = geno_snp();
+        variant.allele_count = 5;
+        let depth = HashMap::from([(variant.pos, 50)]);
+        let kept = filter_vcf_record(&[variant], &depth, 3, 0.05);
+        assert_eq!(kept.len(), 1);
+        let (alt, cover) = genotype_from_bam(
+            &geno_path("reads.sam"), GENO_REF.as_bytes(), "chrM", &kept, GENOTYPE_MAX_ED_ONT, true,
+        );
+        let (matrix, _, reads) = construct_matrix(&alt, &cover, &kept, false);
+        assert_eq!(reads, ["r_alt", "r_ref", "r_split"]);
+        assert_eq!(matrix.row(0).to_vec(), [1.0, 0.0, 1.0]);
+        assert!(format_vcf_record(&kept[0], depth[&kept[0].pos], 0.15, false, None, false)
+            .contains("\tDP=50\tGT:AD:HF\t1:5:0.1"));
+    }
+
+    #[test]
+    fn ont_final_genotyping_uses_a_clipped_flank_at_the_reference_end() {
+        let v = var(3, "A", "T", 5);
+        let name = generate_variant_name(&v);
+        let (rr, cr) = genotype_from_bam(
+            &geno_path("reads.sam"), GENO_REF.as_bytes(), "chrM", &[v], GENOTYPE_MAX_ED_ONT, true,
+        );
+        assert!(cr[&name].contains("r_ref"));
+        assert!(!alt_reads(&rr, &name).contains("r_ref"));
     }
 
     #[test]
@@ -2741,7 +3527,7 @@ mod tests {
         let (rr, cr) = run_geno("split_disagree.sam", &[geno_snp()]);
         assert!(!cr[name].contains("r_split"));
         assert!(!alt_reads(&rr, name).contains("r_split"));
-        assert!(cr[name].contains("chrM"));
+        assert!(!cr[name].contains("chrM"));
     }
 
     #[test]
@@ -2753,25 +3539,24 @@ mod tests {
         assert!(alt_reads(&rr, &dname).contains("r_del"));
         assert!(cr[&dname].contains("r_ref") && !alt_reads(&rr, &dname).contains("r_ref"));
 
-        let (m, vars, reads) = construct_matrix(&rr, &cr, &variants);
+        let (m, vars, reads) = construct_matrix(&rr, &cr, &variants, true);
         let col = |n: &str| reads.iter().position(|r| r == n).unwrap();
         let row = |n: &str| vars.iter().position(|v| generate_variant_name(v) == n).unwrap();
         assert_eq!(m[[row(sname), col("r_alt")]], 1.0);
         assert_eq!(m[[row(sname), col("r_ref")]], 0.0);
         assert!(m[[row(sname), col("r_del")]].is_nan());
         assert_eq!(m[[row(&dname), col("r_del")]], 1.0);
-        assert_eq!(m[[row(sname), col("chrM")]], 0.0);
-        assert_eq!(m[[row(&dname), col("chrM")]], 0.0);
+        assert!(!reads.iter().any(|read| read == "chrM"));
     }
 
     #[test]
-    fn genotype_from_bam_variant_without_a_window_is_only_the_ref_column() {
+    fn genotype_from_bam_variant_without_a_window_has_no_coverage() {
         // The window would cross the origin: no read can call it.
         let v = var(3, "A", "T", 5);
         let name = generate_variant_name(&v);
         let (rr, cr) = run_geno("reads.sam", &[v]);
         assert!(alt_reads(&rr, &name).is_empty());
-        assert_eq!(sorted(cr[&name].clone()), ["chrM"]);
+        assert!(cr[&name].is_empty());
     }
 
     #[test]
@@ -2785,31 +3570,281 @@ mod tests {
     }
 
     #[test]
-    fn genotype_from_bam_unknown_ref_name_returns_ref_column_only() {
+    fn genotype_from_bam_unknown_ref_name_returns_empty_coverage() {
         let name = "m.31A>T";
         let (rr, cr) = genotype_from_bam(
-            &geno_path("reads_second_contig.sam"), GENO_REF.as_bytes(), "not_a_contig", &[geno_snp()], u32::MAX,
+            &geno_path("reads_second_contig.sam"), GENO_REF.as_bytes(), "not_a_contig", &[geno_snp()], u32::MAX, false,
         );
         assert!(alt_reads(&rr, name).is_empty());
-        assert_eq!(sorted(cr[name].clone()), ["not_a_contig"]);
+        assert!(cr[name].is_empty());
     }
 
     #[test]
-    fn write_final_matrix_regenotypes_from_the_bam_when_given() {
-        let dir = std::env::temp_dir().join(format!("himito_final_matrix_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let out = dir.join("out.vcf");
-        let graph_matrix = Array2::from_shape_vec((1, 2), vec![1.0, f64::NAN]).unwrap();
-        let graph_reads = ["g1".to_string(), "g2".to_string()];
-        let matrix_csv = || std::fs::read_to_string(out.with_extension("matrix.csv")).unwrap();
+    fn final_matrix_omits_reads_exclusive_to_rejected_rescues() {
+        let variant = geno_snp();
+        let (alt, mut cover) = run_geno("reads.sam", &[variant.clone()]);
+        cover.insert("m.50C>G".into(), HashSet::from(["rejected_only".into()]));
+        let (matrix, _, reads) = construct_matrix(&alt, &cover, &[variant], false);
+        assert_eq!(reads, ["r_alt", "r_ref", "r_split"]);
+        assert_eq!(matrix.row(0).to_vec(), [1.0, 0.0, 1.0]);
+    }
+    /// Variant x read matrix from `(pos, alt reads)` rows over `n` full-length reads `r000..`;
+    /// reads listed in `missing` are uncovered at every site.
+    fn sh_matrix(n: usize, rows: &[(usize, Vec<usize>)], missing: &[usize]) -> (Array2<f64>, Vec<Variant>, Vec<String>) {
+        let reads: Vec<String> = (0..n).map(|i| format!("r{i:03}")).collect();
+        let vars: Vec<Variant> = rows.iter().map(|(p, alt)| var(*p, "A", "G", alt.len())).collect();
+        let mut m = Array2::<f64>::zeros((rows.len(), n));
+        for (r, (_, alt)) in rows.iter().enumerate() {
+            for &c in alt { m[[r, c]] = 1.0; }
+            for &c in missing { m[[r, c]] = f64::NAN; }
+        }
+        (m, vars, reads)
+    }
+    fn names(xs: &[usize]) -> HashSet<String> { xs.iter().map(|i| format!("r{i:03}")).collect() }
 
-        write_final_matrix(&out, &graph_matrix, &[geno_snp()], &[], &graph_reads, None).unwrap();
-        assert_eq!(matrix_csv(), "variant,g1,g2\nm.31A>T,1,\n");
+    #[test]
+    fn second_haplotype_reads_are_ref_at_own_variants_and_share_linked_variants() {
+        // 100 reads; reads 0..5 are foreign: REF at three of the sample's own homoplasmic variants,
+        // ALT at three variants of their own. Site 500 is shared by both haplotypes.
+        let foreign: Vec<usize> = (0..5).collect();
+        let own: Vec<usize> = (5..100).collect();
+        let all: Vec<usize> = (0..100).collect();
+        let rows = vec![
+            (500, all.clone()),
+            (1000, own.clone()), (3000, own.clone()), (6000, own.clone()),
+            (9000, foreign.clone()), (12000, foreign.clone()), (15000, foreign.clone()),
+            (7000, vec![50, 51, 52, 53]), // an ordinary heteroplasmy on the sample's own reads
+        ];
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        let found = detect_second_haplotype(&m, &vars, &reads, "chrM");
+        assert_eq!(found.reads, names(&foreign));
+        let expect: HashSet<String> = ["m.9001A>G", "m.12001A>G", "m.15001A>G"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(found.variants, expect, "own, shared and unrelated variants stay unflagged");
+    }
 
-        let bam = geno_path("reads.sam");
-        let src = GenotypeSource { bam: &bam, refseq: GENO_REF.as_bytes(), ref_name: "chrM", max_ed: u32::MAX };
-        write_final_matrix(&out, &graph_matrix, &[geno_snp()], &[], &graph_reads, Some(&src)).unwrap();
-        // Reads sorted by name, the ref pseudo-read all 0, r_del (tie) and r_short (partial) missing.
-        assert_eq!(matrix_csv(), "variant,chrM,r_alt,r_ref,r_split\nm.31A>T,0,1,0,1\n");
+    #[test]
+    fn a_lineage_inside_the_sample_is_not_a_second_haplotype() {
+        // Six perfectly linked private variants on 20 reads that keep every homoplasmic variant:
+        // linked heteroplasmies without reversions are a lineage.
+        let all: Vec<usize> = (0..100).collect();
+        let clade: Vec<usize> = (0..20).collect();
+        let mut rows = vec![(1000, all.clone()), (3000, all.clone()), (6000, all.clone())];
+        rows.extend([2000, 4000, 8000, 10000, 12000, 14000].iter().map(|&p| (p, clade.clone())));
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        assert_eq!(detect_second_haplotype(&m, &vars, &reads, "chrM"), SecondHaplotype::default());
+
+        // Scattered REF calls at homoplasmic sites (errors on different reads) are not linked either.
+        let rows: Vec<(usize, Vec<usize>)> = (0..6)
+            .map(|k| (1000 + 2000 * k, (0..100).filter(|c| (c + 17 * k) % 25 != 0).collect()))
+            .collect();
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        assert_eq!(detect_second_haplotype(&m, &vars, &reads, "chrM"), SecondHaplotype::default());
+    }
+
+    #[test]
+    fn second_haplotype_handles_high_fractions_clusters_and_the_reference_read() {
+        // 38% contamination: the sample's own variants are no longer homoplasmic but still the consensus.
+        let foreign: Vec<usize> = (0..38).collect();
+        let own: Vec<usize> = (38..100).collect();
+        let rows = vec![
+            (1000, own.clone()), (3000, own.clone()), (6000, own.clone()),
+            (9000, foreign.clone()), (12000, foreign.clone()), (15000, foreign.clone()),
+        ];
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        assert_eq!(detect_second_haplotype(&m, &vars, &reads, "chrM").reads, names(&foreign));
+
+        // The same differences packed within 50 bp are one locus, not a haplotype.
+        let near: Vec<(usize, Vec<usize>)> = rows.iter().enumerate().map(|(i, (_, a))| (3000 + 5 * i, a.clone())).collect();
+        let (m, vars, reads) = sh_matrix(100, &near, &[]);
+        assert!(detect_second_haplotype(&m, &vars, &reads, "chrM").reads.is_empty());
+
+        // A reference pseudo-read (REF everywhere) never joins, and partial reads are judged on what they cover.
+        let foreign: Vec<usize> = (1..6).collect();
+        let own: Vec<usize> = (6..100).collect();
+        let rows = vec![
+            (1000, own.clone()), (3000, own.clone()), (6000, own.clone()),
+            (9000, foreign.clone()), (12000, foreign.clone()), (15000, foreign.clone()),
+        ];
+        let (m, vars, mut reads) = sh_matrix(100, &rows, &[99]);
+        reads[0] = "chrM".to_string();
+        let found = detect_second_haplotype(&m, &vars, &reads, "chrM");
+        assert_eq!(found.reads, names(&foreign));
+    }
+
+    #[test]
+    fn second_haplotype_flag_joins_other_vcf_filters() {
+        let rec = format_vcf_record(&var(100, "A", "G", 5), 100, 0.15, false, None, true);
+        assert!(rec.contains("\tSecond_haplotype\t"), "{rec}");
+        let rec = format_vcf_record(&var(100, "GA", "G", 5), 100, 0.15, false, None, true);
+        assert!(rec.contains("Potential_Artifact;Second_haplotype"), "{rec}");
+        assert!(format_vcf_record(&var(100, "A", "G", 5), 100, 0.15, false, None, false).contains("\tPASS\t"));
+    }
+    #[test]
+    fn a_rare_haplotype_close_to_the_samples_own_is_found_after_the_others() {
+        // Own reads 50..200; distant foreign reads 0..45; reads 45..50 are a rare haplotype that
+        // shares half of the sample's own variants, so the first round does not assign them.
+        let far: Vec<usize> = (0..45).collect();
+        let near: Vec<usize> = (45..50).collect();
+        let own: Vec<usize> = (50..200).collect();
+        let own_near: Vec<usize> = (45..200).collect();
+        let mut rows: Vec<(usize, Vec<usize>)> = Vec::new();
+        for k in 0..6 { rows.push((500 + 1000 * k, own.clone())); }        // own only
+        for k in 0..6 { rows.push((6500 + 1000 * k, own_near.clone())); }  // own + near
+        for k in 0..4 { rows.push((12600 + 500 * k, far.clone())); }
+        for k in 0..4 { rows.push((14700 + 400 * k, near.clone())); }
+        let (m, vars, reads) = sh_matrix(200, &rows, &[]);
+        let first = second_haplotype_round(&m, &vars, &reads, "chrM");
+        assert_eq!(first.len(), 45, "the close haplotype is hidden in the first round");
+        let found = detect_second_haplotype(&m, &vars, &reads, "chrM");
+        assert_eq!(found.reads, names(&(0..50).collect::<Vec<_>>()));
+        assert_eq!(found.variants.len(), 8);
+    }
+
+    #[test]
+    fn foreign_reads_are_numbered_by_haplotype_from_two() {
+        // The matrix of `a_rare_haplotype_close_to_the_samples_own_is_found_after_the_others`.
+        let far: Vec<usize> = (0..45).collect();
+        let near: Vec<usize> = (45..50).collect();
+        let own: Vec<usize> = (50..200).collect();
+        let own_near: Vec<usize> = (45..200).collect();
+        let mut rows: Vec<(usize, Vec<usize>)> = Vec::new();
+        for k in 0..6 { rows.push((500 + 1000 * k, own.clone())); }
+        for k in 0..6 { rows.push((6500 + 1000 * k, own_near.clone())); }
+        for k in 0..4 { rows.push((12600 + 500 * k, far.clone())); }
+        for k in 0..4 { rows.push((14700 + 400 * k, near.clone())); }
+        let (m, vars, reads) = sh_matrix(200, &rows, &[]);
+        let found = detect_second_haplotype(&m, &vars, &reads, "chrM");
+        assert_eq!(found.n_foreign(), 2);
+        assert_eq!(found.haplotype_of["r000"], 2, "1 is the sample's own haplotype");
+        assert_eq!(found.haplotype_of["r047"], 3);
+        assert_eq!(found.haplotype_of.len(), 50);
+        assert!(found.unclustered.is_empty());
+        assert_eq!(found.excluded(), found.reads);
+    }
+
+    #[test]
+    fn an_even_mixture_is_split_the_same_way_every_time() {
+        // 50/50: both halves form a group of 50. Which one is the sample's own must not
+        // depend on hash order.
+        let a: Vec<usize> = (0..50).collect();
+        let b: Vec<usize> = (50..100).collect();
+        let mut rows: Vec<(usize, Vec<usize>)> = Vec::new();
+        for k in 0..6 { rows.push((1000 + 2000 * k, a.clone())); }
+        for k in 0..6 { rows.push((2000 + 2000 * k, b.clone())); }
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        for _ in 0..20 {
+            let found = detect_second_haplotype(&m, &vars, &reads, "chrM");
+            assert_eq!(found.reads, names(&b), "the group holding the lowest read index is the sample's own");
+        }
+    }
+
+    #[test]
+    fn a_single_read_that_reverts_the_backbone_is_foreign() {
+        // 100 reads, eight homoplasmic sites. Read 7 is REF at five of them and ALT at three,
+        // like a lone read of another haplogroup. Read 9 has one REF call (an error).
+        let all_but = |skip: &[usize]| (0..100).filter(|c| !skip.contains(c)).collect::<Vec<usize>>();
+        let mut rows: Vec<(usize, Vec<usize>)> = Vec::new();
+        for k in 0..5 { rows.push((1000 + 1000 * k, all_but(&[7]))); }
+        rows.push((7000, all_but(&[9])));
+        rows.push((8000, all_but(&[])));
+        rows.push((9000, all_but(&[])));
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        let found = detect_second_haplotype(&m, &vars, &reads, "chrM");
+        assert!(found.reads.is_empty() && found.variants.is_empty(), "one read is not a haplotype");
+        assert_eq!(found.unclustered, names(&[7]));
+        assert_eq!(found.excluded(), names(&[7]));
+        assert_eq!(found.n_foreign(), 0);
+    }
+
+    #[test]
+    fn a_read_needs_four_separated_reversions_to_be_foreign() {
+        // Read 3 is REF at three backbone sites only; read 5 at four sites packed within 50 bp.
+        let all_but = |skip: &[usize]| (0..100).filter(|c| !skip.contains(c)).collect::<Vec<usize>>();
+        let mut rows: Vec<(usize, Vec<usize>)> = Vec::new();
+        for k in 0..3 { rows.push((1000 + 1000 * k, all_but(&[3]))); }
+        for k in 0..4 { rows.push((6000 + 10 * k, all_but(&[5]))); }
+        for k in 0..4 { rows.push((9000 + 1000 * k, all_but(&[]))); }
+        let (m, vars, reads) = sh_matrix(100, &rows, &[]);
+        assert_eq!(detect_second_haplotype(&m, &vars, &reads, "chrM"), SecondHaplotype::default());
+    }
+
+    #[test]
+    fn strip_reads_keeps_the_chosen_reads_and_always_the_reference() {
+        let two_edges = || graph(
+            &[("A1", json!({"pos": 0, "seq": "A"})), ("A2", json!({"pos": 10, "seq": "C"}))],
+            &[
+                ("E1", json!({"src": ["A1"], "dst": ["A2"], "seq": "", "reads": ["r1", "r2", "chrM"]})),
+                ("E2", json!({"src": ["A1"], "dst": ["A2"], "seq": "", "reads": ["r2"]})),
+            ],
+        );
+        let set = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+
+        let mut g = two_edges();
+        strip_reads(&mut g, &ReadSet::Without(&set(&["r2"])), "chrM");
+        assert_eq!(edge_reads(&g, "E1"), set(&["r1", "chrM"]));
+        assert!(edge_reads(&g, "E2").is_empty());
+
+        let mut g = two_edges();
+        strip_reads(&mut g, &ReadSet::Only(&set(&["r2"])), "chrM");
+        assert_eq!(edge_reads(&g, "E1"), set(&["r2", "chrM"]), "the reference path stays");
+        assert_eq!(edge_reads(&g, "E2"), set(&["r2"]));
+
+        let mut g = two_edges();
+        strip_reads(&mut g, &ReadSet::All, "chrM");
+        assert_eq!(edge_reads(&g, "E1"), set(&["r1", "r2", "chrM"]));
+    }
+
+    #[test]
+    fn write_bam_subset_keeps_every_alignment_of_the_chosen_reads() {
+        // reads.sam: r_ref, r_alt, r_del, r_short, and r_split twice (primary + supplementary).
+        let set = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        let names_in = |reads: &ReadSet| {
+            let out = std::env::temp_dir().join(format!("himito_subset_{}.bam", std::process::id()));
+            let kept = write_bam_subset(&geno_path("reads.sam"), reads, &out).unwrap();
+            let mut names: Vec<String> = BamReader::from_path(&out).unwrap().records()
+                .map(|r| String::from_utf8_lossy(r.unwrap().qname()).to_string())
+                .collect();
+            std::fs::remove_file(&out).unwrap();
+            names.sort();
+            assert_eq!(kept, names.len());
+            names
+        };
+        assert_eq!(names_in(&ReadSet::Without(&set(&["r_alt", "r_split"]))), ["r_del", "r_ref", "r_short"]);
+        assert_eq!(names_in(&ReadSet::Only(&set(&["r_ref", "r_split"]))), ["r_ref", "r_split", "r_split"]);
+    }
+
+    #[test]
+    fn read_assignment_gives_every_read_its_haplotype() {
+        let reads: Vec<String> = ["r4", "r1", "r3", "r2"].iter().map(|s| s.to_string()).collect();
+        let second = SecondHaplotype {
+            reads: HashSet::from(["r2".to_string(), "r4".to_string()]),
+            haplotype_of: HashMap::from([("r2".to_string(), 2), ("r4".to_string(), 3)]),
+            unclustered: HashSet::from(["r3".to_string()]),
+            ..SecondHaplotype::default()
+        };
+        assert_eq!(read_assignment_tsv(&reads, &second), "read\thaplotype\nr1\t1\nr2\t2\nr3\tNA\nr4\t3\n");
+        assert_eq!(read_assignment_tsv(&reads[..1], &SecondHaplotype::default()), "read\thaplotype\nr4\t1\n");
+    }
+
+    #[test]
+    fn record_filters_is_what_the_vcf_record_shows() {
+        // (variant, depth, exempt from the indel-artifact rule, second haplotype)
+        let mut flagged = var(200, "A", "G", 50);
+        flagged.filter = Some("Strand_bias".to_string());
+        let cases = [
+            (var(100, "A", "G", 5), 100, false, false),
+            (var(100, "GA", "G", 5), 100, false, false),
+            (var(100, "GA", "G", 5), 100, true, false),
+            (var(100, "GA", "G", 5), 100, false, true),
+            (flagged, 100, false, false),
+        ];
+        let expect = ["PASS", "Potential_Artifact", "PASS", "Potential_Artifact;Second_haplotype", "Strand_bias"];
+        for ((v, dp, skip, second), want) in cases.iter().zip(expect) {
+            let filters = record_filters(v, *dp, 0.15, *skip, *second);
+            let shown = if filters.is_empty() { "PASS".to_string() } else { filters.join(";") };
+            assert_eq!(shown, want);
+            let record = format_vcf_record(v, *dp, 0.15, *skip, None, *second);
+            assert_eq!(record.split('\t').nth(6).unwrap(), want);
+        }
     }
 }

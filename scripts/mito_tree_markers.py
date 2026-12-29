@@ -40,7 +40,17 @@ Rooting and dating
 Root, in order of preference: an ancestral tip added to the alignment
 (``--rsrs`` here, ``--root-tip RSRS`` there), the branch that best separates
 L0 from the rest (needs ``--haplogrep``), the midpoint. Node age is rho, the
-mean distance from a node to the tips below it. Years are substitutions per
+mean distance from a node to the tips below it.
+
+Branch lengths are substitutions counted on the tree: with ``--alignment``
+(the FASTA ``alignment`` wrote) ``markers`` places every SNV column on the
+rooted topology by Fitch parsimony and uses the number of changes on each
+branch. IQ-TREE's own lengths are not used for dating, because under a
+rate-heterogeneity model on thousands of near-identical genomes one
+substitution comes out as several expected substitutions per site (3.9 in a
+12.5k-assembly run). Without ``--alignment`` the ML lengths times
+``total_sites`` are used as before, and a warning says so. Indel columns
+shape the topology but are not counted. Years are substitutions per
 site divided by ``--rate`` (1.665e-8, Soares et al. 2009, no
 purifying-selection correction). Masking fast sites lowers the true rate of
 what is left, so ages in years are somewhat underestimated; the cut itself
@@ -657,6 +667,128 @@ class RootedTree:
         return text[self.root] + ";"
 
 
+def read_alignment(path):
+    """Every record of an aligned FASTA: ``{name: bytes}``."""
+    sequences, name, parts = {}, None, []
+    with open(path) as handle:
+        for line in handle:
+            if line.startswith(">"):
+                if name is not None:
+                    sequences[name] = "".join(parts).upper().encode()
+                name, parts = line[1:].strip().split()[0], []
+            elif name is not None:
+                parts.append(line.strip())
+    if name is not None:
+        sequences[name] = "".join(parts).upper().encode()
+    lengths = {len(s) for s in sequences.values()}
+    if len(lengths) != 1:
+        raise SystemExit(f"{path}: sequences are not all the same length")
+    return sequences
+
+
+# One hex digit per alignment column: a bit per base, all four for N or a gap.
+_NIBBLE = bytes.maketrans(b"ACGT", b"1248")
+_TO_NIBBLE = bytes(_NIBBLE[b] if chr(b) in "ACGT" else ord("f") for b in range(256))
+_bit_count = getattr(int, "bit_count", None) or (lambda value: bin(value).count("1"))
+
+
+def _occupied(value, ones):
+    """A 1 in every column (hex digit) of ``value`` that is not 0."""
+    return (value | value >> 1 | value >> 2 | value >> 3) & ones
+
+
+def parsimony_lengths(tree, sequences, counted_columns, root_sequence=None):
+    """Fitch parsimony on the rooted tree: substitutions on every branch.
+
+    Sets ``tree.length`` to the number of changes in the first
+    ``counted_columns`` alignment columns (the SNVs) on the branch above each
+    node, and returns ``(counted, other)`` total changes. A column is one
+    hex digit of a Python integer, so a node costs a few big-integer
+    operations whatever the number of columns.
+
+    When the tree gives no way to tell on which side of the root a change
+    happened (no ``root_sequence``), it is shared equally between the
+    branches under the root.
+    """
+    width = len(next(iter(sequences.values())))
+    ones = int("1" * width, 16)
+    counted = int("f" * counted_columns + "0" * (width - counted_columns), 16) \
+        if counted_columns else 0
+
+    sets = {}
+    for node in reversed(tree.order):
+        if tree.is_tip(node):
+            name = tree.names[node]
+            if name not in sequences:
+                raise SystemExit(f"tip {name!r} is not in the alignment")
+            sets[node] = int(sequences[name].translate(_TO_NIBBLE), 16)
+            continue
+        current = None
+        for child in tree.children[node]:
+            if current is None:
+                current = sets[child]
+                continue
+            both = current & sets[child]
+            agree = _occupied(both, ones) * 15
+            current = both | ((current | sets[child]) & ~agree)
+        sets[node] = current
+
+    def lowest(value):
+        """The lowest base of every column's set."""
+        b0 = value & ones
+        b1 = (value >> 1) & ones & ~b0
+        b2 = (value >> 2) & ones & ~b0 & ~b1
+        b3 = (value >> 3) & ones & ~b0 & ~b1 & ~b2
+        return b0 | b1 << 1 | b2 << 2 | b3 << 3
+
+    root = tree.root
+    hint = 0
+    if root_sequence is not None:
+        hint = int(root_sequence.translate(_TO_NIBBLE), 16)
+        # An N in the ancestral sequence says nothing.
+        hint &= ~(_occupied(hint ^ lowest(hint), ones) * 15)
+    hinted = sets[root] & hint
+    rest = sets[root] & ~(_occupied(hinted, ones) * 15)
+    # Columns where the root holds several bases and nothing settles which.
+    undecided_columns = _occupied(rest ^ lowest(rest), ones)
+    undecided = undecided_columns * 15
+    state = {root: hinted | lowest(rest)}
+
+    totals = [0, 0]
+    tree.length[root] = 0.0
+    for node in tree.order:
+        if node == root:
+            continue
+        parent = tree.parent[node]
+        kept = state[parent] & sets[node]
+        if parent == root and undecided:
+            # Under an undecided root column each branch takes its own base,
+            # one of the root's when it has any of them.
+            kept = (kept & ~undecided) | lowest(sets[root] & sets[node] & undecided)
+        state[node] = kept | lowest(sets[node] & ~(_occupied(kept, ones) * 15))
+        changed = _occupied(state[node] & ~state[parent], ones)
+        if parent == root:
+            changed &= ~undecided_columns
+        on_counted = _bit_count(changed & counted)
+        tree.length[node] = float(on_counted)
+        totals[0] += on_counted
+        totals[1] += _bit_count(changed) - on_counted
+
+    shared = 0
+    if undecided:
+        # One change for every base beyond the first seen under the root.
+        seen = 0
+        for child in tree.children[root]:
+            seen |= state[child] & undecided
+        shared = _bit_count(seen & counted) - _bit_count(undecided_columns & counted)
+        other = (_bit_count(seen) - _bit_count(undecided_columns)) - shared
+        for child in tree.children[root]:
+            tree.length[child] += shared / len(tree.children[root])
+        totals[0] += shared
+        totals[1] += other
+    return totals[0], totals[1], shared
+
+
 def cut_by_age(tree, cut_rho):
     """``{node: marker node}``; ``None`` for a node above the cut."""
     marker = {}
@@ -740,6 +872,28 @@ def run_markers(args):
         root = tree.midpoint()
         log("root: midpoint (no ancestral tip, no L0 calls)")
     tree.orient(root)
+
+    if args.alignment:
+        sequences = read_alignment(args.alignment)
+        width = len(next(iter(sequences.values())))
+        snv_columns = stats.get("snv_columns", width)
+        if snv_columns + stats.get("indel_columns", 0) != width:
+            raise SystemExit(
+                f"{args.alignment} has {width} columns, {args.stats} says "
+                f"{snv_columns} SNV + {stats.get('indel_columns', 0)} indel")
+        ml_total = sum(tree.length.values())
+        counted, other, shared = parsimony_lengths(
+            tree, sequences, snv_columns, sequences.get(root_tip) if root_tip else None)
+        log(f"branch lengths: {counted:.0f} SNV changes by parsimony on "
+            f"{snv_columns} columns ({other:.0f} indel changes not counted; "
+            f"{shared} at the root shared between its branches)")
+        if counted:
+            log(f"branch lengths: the ML lengths gave {ml_total:.0f}, "
+                f"{ml_total / counted:.2f} per counted substitution")
+    else:
+        log("WARNING: no --alignment, so branch lengths are IQ-TREE's lengths "
+            "times the number of sites; under +G on a large tree these "
+            "overstate substitutions several-fold, and so do rho and the ages")
     tree.date()
 
     years_per_substitution = 1.0 / (args.rate * total_sites)
@@ -822,13 +976,22 @@ def run_markers(args):
                 ",".join(defining[marker]) or "."]) + "\n")
 
     with open(f"{args.out}.samples.tsv", "w") as out:
-        out.write("sample\tmarker\thaplogroup\tin_tree\n")
+        # Substitutions private to the assembly, and from the root down to it:
+        # an assembly far above the others on either is worth a look.
+        depth = {tree.root: 0.0}
+        for node in tree.order[1:]:
+            depth[node] = depth[tree.parent[node]] + tree.length[node]
+        out.write("sample\tmarker\thaplogroup\tin_tree\t"
+                  "terminal_substitutions\troot_to_tip_substitutions\n")
         for sample in samples:
             marker = sample_marker.get(sample)
+            tip = tip_of.get(sample)
             out.write("\t".join([
                 sample, marker_id.get(marker, "."),
                 haplogroups.get(sample, "."),
-                "yes" if sample in sample_marker else "no"]) + "\n")
+                "yes" if sample in sample_marker else "no",
+                "." if tip is None else f"{tree.length[tip]:g}",
+                "." if tip is None else f"{depth[tip]:g}"]) + "\n")
 
     with open(f"{args.out}.calibration.tsv", "w") as out:
         out.write(f"prefix{args.prefix_length}\trho\tage_years\tcarriers\n")
@@ -846,6 +1009,8 @@ def run_markers(args):
         out.write(f"##contig=<ID=chrM,length={max(CHRM_LENGTH, len(kept))}>\n")
         out.write(f"##ageCut=<rho={cut_rho:.3f},"
                   f"years={cut_rho * years_per_substitution:.0f}>\n")
+        out.write("##branchLengths="
+                  f"{'parsimony' if args.alignment else 'ML_times_sites'}\n")
         out.write('##INFO=<ID=HI,Number=1,Type=String,Description="Tree clade; '
                   'POS is an arbitrary index, REF/ALT are placeholders">\n')
         out.write('##INFO=<ID=HG,Number=1,Type=String,Description="Most common '
@@ -915,6 +1080,8 @@ def main(argv=None):
     m.add_argument("--tree", required=True, help="IQ-TREE .treefile")
     m.add_argument("--stats", required=True, help="<out>.stats.json of alignment")
     m.add_argument("--matrix", required=True, help="Himito call matrix.csv")
+    m.add_argument("--alignment", help="<out>.fasta of alignment; branch lengths "
+                                       "become substitutions counted on the tree")
     m.add_argument("--reference", help="rCRS FASTA; its id is dropped from the matrix")
     m.add_argument("--out", required=True, help="output prefix")
     m.add_argument("--root-tip", help="ancestral tip to root on "

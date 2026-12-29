@@ -1186,7 +1186,13 @@ fn run(
     } else {
         &raw
     };
-    let binary = filter_matrix(analysis_raw, &hf, tracts, include_non_snvs);
+    let mut binary = filter_matrix(analysis_raw, &hf, tracts, include_non_snvs);
+    // Without tract collapse, calls inside the poly-C tracts are too sparse to place on a tree:
+    // a single read can nest another variant under one, and cleaning then copies it to every carrier.
+    let poly_c = if tracts.is_empty() { drop_poly_c_rows(&mut binary) } else { BTreeSet::new() };
+    if !poly_c.is_empty() {
+        info!("[lineage] {} poly-C tract variant(s) left out of the tree", poly_c.len());
+    }
     info!("[lineage] {} informative and {} homoplasmic variant(s)", binary.variants.len(), homoplasmic.len());
 
     let out = crate::scite::run_scite_pipeline(
@@ -1208,6 +1214,7 @@ fn run(
     for (name, row) in analysis_raw.variants.iter().zip(&analysis_raw.data) {
         if hf.admits_export(name) && (include_non_snvs || is_snv(name))
             && !homoplasmic.contains(name) && !hf.above_ceiling(name, row_hf(row).2, tracts)
+            && !poly_c.contains(name)
             && included.insert(name.clone())
         {
             cleaned.variants.push(name.clone());
@@ -1246,6 +1253,19 @@ fn run(
         &format!("{output_prefix}.imputation_summary.json"),
     )?;
     write_haplotype_map(&out.cleaned_haplotypes, &format!("{output_prefix}.cleaned_haplotype_map.tsv"))
+}
+
+/// Remove the rows of `binary` that overlap a poly-C tract, returning their names. They are left
+/// out of the export too: an all-reference placeholder would misstate a variant many reads carry.
+fn drop_poly_c_rows(binary: &mut BinaryMatrix) -> BTreeSet<String> {
+    let mut dropped = BTreeSet::new();
+    let (variants, data) = std::mem::take(&mut binary.variants)
+        .into_iter()
+        .zip(std::mem::take(&mut binary.data))
+        .filter(|(name, _)| !crate::tracts::in_poly_c_tract(name) || !dropped.insert(name.clone()))
+        .unzip();
+    (binary.variants, binary.data) = (variants, data);
+    dropped
 }
 
 /// Cleaned rows for the SNVs that tract collapse folded into tract alleles (`raw` rows missing from
@@ -1591,13 +1611,13 @@ mod tests {
     #[test]
     fn default_tree_uses_only_heteroplasmic_snvs_and_retains_all_reads() {
         // No raw profile has 3 reads: denoising must still proceed.
-        let csv = "variant,r1,r2,r3,r4\nm.100A>G,1,1,0,0\nm.16189T>C,1,0,1,0\nm.300A>AC,1,1,0,0\nm.400AT>A,1,1,0,0\nm.500AC>GT,1,1,0,0\nm.600A>G,1,1,1,1\n";
+        let csv = "variant,r1,r2,r3,r4\nm.100A>G,1,1,0,0\nm.200T>C,1,0,1,0\nm.300A>AC,1,1,0,0\nm.400AT>A,1,1,0,0\nm.500AC>GT,1,1,0,0\nm.600A>G,1,1,1,1\n";
         let prefix = run_small_lineage("himito_direct_snvs", csv, true, &[], false);
         let matrix = std::fs::read_to_string(format!("{prefix}.cleaned_matrix_all_variants.csv")).unwrap();
         assert_eq!(matrix.lines().count(), 4);
         assert!(matrix.contains("m.600A>G,1,1,1,1"));
         assert!(matrix.contains("m.100A>G"));
-        assert!(matrix.contains("m.16189T>C"));
+        assert!(matrix.contains("m.200T>C"));
         for suffix in [".cleaned_matrix_all_variants.csv", ".cleaned_haplotype_map.tsv", ".mutation_tree.tsv", ".read_lineage.nwk"] {
             let text = std::fs::read_to_string(format!("{prefix}{suffix}")).unwrap();
             for excluded in ["m.300A>AC", "m.400AT>A", "m.500AC>GT"] {
@@ -1635,6 +1655,24 @@ mod tests {
             assert_eq!(violations, "variant_a\tvariant_b\nm.100A>G\tm.200C>T\n");
             let comparison = std::fs::read_to_string(format!("{prefix}.tree_comparison.tsv")).unwrap();
             assert!(comparison.lines().nth(1).unwrap().starts_with("compared\t2\t"));
+        }
+    }
+
+    #[test]
+    fn poly_c_tract_variants_are_left_out_of_the_tree_and_the_export() {
+        // m.310T>C is called on few reads; the one read carrying it with m.200 must not nest m.200 under it.
+        let csv = "variant,r1,r2,r3,r4,r5,r6,r7,r8\n\
+                   m.100A>G,1,1,1,1,0,0,0,0\n\
+                   m.200C>T,1,1,0,0,0,0,0,0\n\
+                   m.310T>C,1,,,,1,0,,\n\
+                   m.16189T>C,1,1,0,0,0,0,0,0\n";
+        let prefix = run_small_lineage("himito_poly_c_excluded", csv, false, &[], false);
+        let output = |suffix: &str| std::fs::read_to_string(format!("{prefix}.{suffix}")).unwrap();
+        for table in ["variant_cooccurrence.tsv", "raw_variant_cooccurrence.tsv", "mutation_tree.tsv",
+                      "cleaned_matrix_all_variants.csv"] {
+            let text = output(table);
+            assert!(!text.contains("m.310T>C") && !text.contains("m.16189T>C"), "{table}: {text}");
+            assert!(text.contains("m.100A>G") && text.contains("m.200C>T"), "{table}: {text}");
         }
     }
 
@@ -1795,8 +1833,8 @@ mod tests {
             assert_eq!(snvs.lines().count(), 2, "{snvs}");
             assert!(snvs.lines().nth(1).unwrap().starts_with("m.100A>G,"));
             let out = std::fs::read_to_string(format!("{prefix}.cleaned_matrix_including_non_snvs.csv")).unwrap();
-            assert_eq!(out.contains("m.16183A>AC"), !on, "{out}");
-            assert_eq!(out.contains("m.16189T>TC"), !on, "{out}");
+            // Uncollapsed, the poly-C calls are left out of the tree and the export altogether.
+            assert!(!out.contains("m.16183A>AC") && !out.contains("m.16189T>TC"), "{out}");
             assert_eq!(out.contains("m.16183ACCCCCTCCCC>"), on, "{out}");
         }
     }

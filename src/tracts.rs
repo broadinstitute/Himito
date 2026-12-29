@@ -34,6 +34,18 @@ pub fn overlaps_tract(span: &VariantSpan) -> bool {
     KNOWN_TRACTS.iter().any(|t| tract_span(t).overlaps(span))
 }
 
+/// The [`KNOWN_TRACTS`] that are poly-C runs. Most reads have no usable call inside them.
+const POLY_C_TRACTS: &[&str] = &["D310", "HVS1-C"];
+
+/// Whether variant `name` overlaps a poly-C tract (D310, HVS1-C).
+pub fn in_poly_c_tract(name: &str) -> bool {
+    let span = crate::scite::variant_spans(&[name.to_string()])[0];
+    KNOWN_TRACTS
+        .iter()
+        .filter(|t| POLY_C_TRACTS.contains(&t.name))
+        .any(|t| tract_span(t).overlaps(&span))
+}
+
 /// The matrix row name for tract allele `alt`: `m.<start><ref_seq>><alt>`.
 pub fn tract_allele_name(tract: &Tract, alt: &str) -> String {
     format!("m.{}{}>{}", tract.start, tract.ref_seq, alt)
@@ -103,6 +115,19 @@ mod tests {
         assert!(!overlaps_tract(&span("m.16182A>C")));
         assert!(!overlaps_tract(&span("m.16194A>G")));
         assert!(!overlaps_tract(&span("m.3243A>G")));
+    }
+
+    #[test]
+    fn in_poly_c_tract_covers_d310_and_hvs1_only() {
+        assert!(in_poly_c_tract("m.310T>C"));
+        assert!(in_poly_c_tract("m.302A>AC"));
+        assert!(in_poly_c_tract("m.16189T>C"));
+        assert!(in_poly_c_tract("m.16193CA>C"));
+        // The CA repeat is a known tract but not a poly-C run.
+        assert!(!in_poly_c_tract("m.514C>T"));
+        assert!(!in_poly_c_tract("m.316G>A"));
+        assert!(!in_poly_c_tract("m.16182A>C"));
+        assert!(!in_poly_c_tract("m.3243A>G"));
     }
 
     #[test]

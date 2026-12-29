@@ -112,6 +112,7 @@ workflow Himito_cohort_tree_markers {
         input:
             tree = IQtree.tree_file,
             stats = TreeAlignment.stats,
+            alignment = TreeAlignment.alignment,
             matrix = CallVariants.matrix,
             reference = reference_fa,
             script = tree_marker_script,
@@ -444,12 +445,13 @@ task IQtree {
 
 task TreeMarkers {
     meta {
-        description: "Root the tree, date nodes with rho, cut at one age and write the clade markers: dosage VCF, marker table with defining variants, and each sample's marker."
+        description: "Root the tree, count substitutions on each branch by parsimony, date nodes with rho, cut at one age and write the clade markers: dosage VCF, marker table with defining variants, and each sample's marker."
     }
 
     input {
         File tree
         File stats
+        File alignment
         File matrix
         File reference
         File script
@@ -471,6 +473,7 @@ task TreeMarkers {
         python3 ~{script} markers \
             --tree ~{tree} \
             --stats ~{stats} \
+            --alignment ~{alignment} \
             --matrix ~{matrix} \
             --reference ~{reference} \
             --out ~{prefix}.markers \
